@@ -45,8 +45,9 @@ $ git clone https://github.com/ryoy531/CropGenWeaver
 ## Singularity Container and Tutorial Dataset
 Singularity container and tutorial dataset are provided via:
 [Link](https://cgdb.dna.naro.go.jp/data/github/CropGenWeaver/dnl)
-<br>(~20 Gbytes)
+<br>(~20 Gbytes)<br>
 *Downloads may be temporarily unavailable when the number of simultaneous accesses exceeds the rate limit.
+<br>
 
 The following programs are pre-installed in the container `container_ryv2d.sif`:
 ```
