@@ -1,0 +1,1930 @@
+#!/usr/bin/perl -w
+use strict;
+use warnings;
+use Cwd;
+use threads;
+use FindBin;
+use Getopt::Long;
+use File::HomeDir;
+use Sys::Hostname;
+use lib "$FindBin::Bin/scripts";
+use Personal_annotg;
+use Digest::SHA qw(hmac_sha256_hex);
+
+my $host = hostname();
+if($host =~ /gsc0/ || $host eq 'gsc10'){
+	$host = "shiho_gsc";
+}
+elsif($host =~ /cgrp/ || $host =~ /node\d{1,2}-/){
+	$host = "cgrp";
+}
+
+my $wpath = getcwd();
+my $user = getpwuid($>);
+my @ugroups = map { getgrgid($_) } split ' ', $);
+my @dstat = stat('.');
+my $dgrpinfo = $dstat[5];
+my $dir_group = getgrgid($dgrpinfo);
+my $default_ssdcache = "/media/localcache/data";
+$default_ssdcache = Personal_annotg::FormatPath($default_ssdcache);
+my($sec, $min, $hour, $day, $month, $year) = localtime;
+$month = $month +1;
+$year = $year + 1900;
+my $dtstr = sprintf("%04s%02s%02s-%02s%02s%02s", $year, $month, $day, $hour, $min, $sec);
+my ($program_ver, $lastupdate, $copyright) = Personal_annotg::Version();
+
+my $payload_global = $user.$wpath.$dtstr.rand(10).rand(10).rand(10).rand(10);
+my $hmackey_global = Personal_annotg::CommonHmacKey();
+my $token_global = substr(hmac_sha256_hex($payload_global, $hmackey_global), 0, 10);
+
+my $version = "#------------------------------------------------------------\n";
+$version .= "  annotGenome-pipeline $program_ver\n";
+$version .= "  last update  : [$lastupdate]\n";
+$version .= "  copyright    : [$copyright]\n";
+$version .= "  running on   : [$host]\n";
+$version .= "  working path : [$wpath]\n";
+$version .= "  user ID      : [$user]\n";
+$version .= "  dir group    : [$dir_group]\n";
+$version .= "#------------------------------------------------------------\n";
+
+my $script_path = $FindBin::Bin;
+my $sndms = $script_path."/../sndms.pl";
+my $huseraddr = Personal_annotg::UsrAddr($user, $script_path);
+my $status;
+my $HOME = File::HomeDir->my_home;
+
+if( ($host eq 'shiho_gsc' && $user eq $dir_group && $wpath =~ /\/data2\//) || ($host eq 'cgrp' && $user eq $dir_group && $wpath =~ /\/ldshare\//) ){
+	my $dirname0 = Personal_annotg::Prefix($wpath);
+	my $dirgrp0 = Personal_annotg::Grpestimae($wpath, $host);
+	my $husrgroup = Personal_annotg::Getgroup($user);
+	
+	print "\n#-----------------------------------------------------------------------------------#\n";
+	print "!!! WARNING: Your user name is identical to the group name of current directory.\n";
+	print " - directory          = [$dirname0]\n";
+	print " - user               = [$user] ***\n";
+	print " - current dir group  = [$dir_group] *** <- This should be changed!\n";
+	print " - candidate group    = [$dirgrp0]\n";
+#	print "\nTo change this, it needs to exec commands bellow:\n";
+#	print " \$ chown -R $user:$dirgrp0 ../$dirname0\n";
+#	print " \$ chmod g+s ../$dirname0\n";
+	print "#-----------------------------------------------------------------------------------#\n";
+	my $confirm_forcerm = "";
+	if($husrgroup->{$dirgrp0}){
+		print "! Change group name to [$dirgrp0] ? (y/N): ";
+		$confirm_forcerm = <STDIN>;
+	}
+	else{
+		$confirm_forcerm = "n";
+	}
+	if($confirm_forcerm !~ /y/i){
+		if($host eq 'shiho_gsc'){
+			print "\n! Unable to run pipeline unless changing dir group setting under the '/data2/' directory in [$host]\n";
+		}
+		else{
+			print "\n! Unable to run pipeline unless changing dir group setting under the '/ldshare/' directory in [$host]\n";
+		}
+		print "! stop script...\n\n";
+		exit(0);
+	}
+	else{
+		print "\n";
+		my $cmdgrp0 = "chmod 770 -R ./";
+		my $cmdgrp1 = "chown -R $user:$dirgrp0 ./";
+		my $cmdgrp2 = "chmod g+s ./";
+		my $errd = 0;
+		$errd += Personal_annotg::PrintExec($cmdgrp0);
+		$errd += Personal_annotg::PrintExec($cmdgrp1);
+		$errd += Personal_annotg::PrintExec($cmdgrp2);
+		if($errd > 0){
+			print "! error : dir group could not be modified.\n";
+			exit(0);
+		}
+		else{
+			$dir_group = $dirgrp0;
+			sleep(3);
+		}
+	}
+}
+
+if($wpath =~ /\/usr\//){
+	print "! abort script as pipeline cannot be executed under the system directory path...\n";
+	print "! current path=[$wpath]\n";
+	goto END;
+}
+
+my $file_permission = Personal_annotg::Check_script_permission($script_path, $HOME, $user);
+if($file_permission > 0){
+	print "! abort script due to the file permission misconfiguration...\n";
+	$status = "missing";
+	goto END;
+}
+
+print "\n$version";
+
+my $hbin = {};
+$hbin->{ont4genepredict}[0] = $script_path."/ONT4genepredict/ont4genepredict.pl";
+$hbin->{ht2_batch}[0] = $script_path."/ht2-rnaseq-pipe/ht2_batch";
+$hbin->{run_busco5}[0] = $script_path."/scripts/run_busco5.pl";
+$hbin->{Gff3_add_gene_rows}[0] = $script_path."/scripts/Gff3_add_gene_rows.pl";
+$hbin->{run_blat}[0] = $script_path."/scripts/run_blat2hint_mRNA.pl";
+$hbin->{run_augustus}[0] = $script_path."/scripts/run_augustus.pl";
+$hbin->{Gff3_create_summary}[0] = $script_path."/scripts/Gff3_create_summary.pl";
+$hbin->{Gff3_changeprefix}[0] = $script_path."/scripts/Gff3_changeprefix.pl";
+$hbin->{run_gth2gff}[0] = $script_path."/scripts/run_gth2gff.pl";
+$hbin->{run_EVM}[0] = $script_path."/scripts/run_EVM.pl";
+$hbin->{Gff3_merge2refs}[0] = $script_path."/scripts/Gff3_merge2refs_v2.pl";
+$hbin->{Iprscan_batch}[0] = $script_path."/scripts/Iprscan_batch.pl";
+$hbin->{Blast_BDH}[0] = $script_path."/scripts/Blast_BDH.pl";
+$hbin->{RNAscan2gff_plant}[0] = $script_path."/scripts/RNAscan2gff_plant.pl";
+$hbin->{Gff3_combineFiles}[0] = $script_path."/scripts/Gff3_combineFiles.pl";
+$hbin->{Gff3_changeColumn2}[0] = $script_path."/scripts/Gff3_changeColumn2.pl";
+$hbin->{Gff3_join_Gene_NC_snRNA}[0] = $script_path."/scripts/Gff3_join-Gene-NC-snRNA.pl";
+$hbin->{Gff3_fixconflictingChrID}[0] = $script_path."/scripts/Gff3_fixconflictingChrID.pl";
+$hbin->{Gff3_fixconflictingPos}[0] = $script_path."/scripts/Gff3_fixconflictingPos.pl";
+
+if($ARGV[1] && $ARGV[1] =~ /\.sif/ && -e $ARGV[1]){
+	$hbin->{container_sif}[0] = $ARGV[1];
+}
+else{
+	print "! missing singularity sif...\n";
+	Help(1, "null");
+	goto END;
+}
+
+my $hbinpath = Personal_annotg::Search_app2($hbin, $script_path, $HOME, 1, $user, $token_global);
+if($hbinpath->{err}){
+	print "! abort script due to missing program(s) or version inconsistency...\n";
+	goto END;
+}
+
+if(! $ARGV[0]){
+	print "! missing option...\n";
+	Help(1, "null");
+	goto END;
+}
+#>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+elsif($ARGV[0] ne 'check' && $ARGV[0] ne 'run' && $ARGV[0] ne 'prepcmd' && $ARGV[0] ne 'fqlist'){
+	print "! unknown option : [$ARGV[0]]\n";
+	Help(1, "null");
+	goto END;
+}
+#>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+elsif($ARGV[0] eq 'prepcmd'){
+	if(! $ARGV[1] || ! -e $ARGV[1]){
+		print "! missing query list...\n";
+		Help(3, "null");
+		goto END;
+	}
+	else{
+		Personal_annotg::PrepCMDs($ARGV[1], $script_path);
+	}
+	goto END;
+}
+#>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+elsif($ARGV[0] eq 'fqlist'){
+	my $bin_mklist = $script_path."/scripts/create_TsvTemplate.pl";
+	if(! -e $bin_mklist){
+		print "! missing [$bin_mklist]...\n";
+		goto END;
+	}
+	else{
+		system("perl $bin_mklist");
+	}
+	goto END;
+}
+#>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+elsif($ARGV[0] eq 'run'){
+	my $proc_sw = "_proc_sw.txt";
+	my $refseq;
+	my $config;
+	my $expect_numgene;
+	my $gid_prefix;
+	my $gid_digit;
+	my $gff_final;
+	my $anno_ver;
+	my $col2str;
+	my $rmbam;
+	my $wobraker;
+	my $help;
+	my $wdir;
+	my $cpu;
+	my $test_mode = 0;
+	my $xp_wrapper = 0;
+	my $stop_after_ht2;
+	my $stop_after_aug;
+	my $only_gth;
+	my $addsupplegene = "true";
+	my $hpath = {};
+	my $hconfig = {};
+	my $ver_aug = "augustus-3.5.0";
+	my $busco_odb9;
+	my $busco_odb12;
+	my $rfamdb;
+	my $apppath_list = "app_path_list.tsv";
+
+	GetOptions('--genome=s' => \$refseq, '--config=s' => \$config, '--thread=i' => \$cpu, '--output_dir=s' => \$wdir, '--result_gff=s' => \$gff_final, '--prefix_geneID=s' => \$gid_prefix, '--digit_geneID=s' => \$gid_digit, '--annotation_version=i' => \$anno_ver, '--institute=s' => \$col2str, '--x=s' => \$busco_odb12, '--y=s' => \$busco_odb9, '--z=s' => \$rfamdb, '--expect_numgene=i' => \$expect_numgene, '--wo_braker' => \$wobraker, '--1' => \$stop_after_ht2, '--2' => \$stop_after_aug, '--9' => \$only_gth, '--help' => \$help, '--sweepbam' => \$rmbam);
+
+	print "\n";
+	my $err = 0;
+	if(! $refseq || ! -e $refseq){
+		print "! missing --genome [refseq fasta]...\n";
+		$err++;
+	}
+	if(! $config || ! -e $config){
+		print "! missing --config (.tsv)...\n";
+		$err++;
+	}
+	else{
+		$hconfig = Personal_annotg::CheckConfig($config, $HOME, $cpu, $wpath);
+	}
+	if(! $expect_numgene || $expect_numgene =~ /\D/ || $expect_numgene !~ /\d/){
+		print "! missing --expect_numgene [INT]...\n";
+		$err++;
+	}
+	if(! $gid_prefix){
+		print "! missing --prefix_geneID [STR]...\n";
+		$err++;
+	}
+	if(! $gff_final){
+		print "! missing --result_gff [STR (final GFF file name)]...\n";
+		$err++;
+	}
+	if(! $col2str){
+		print "! missing --institute, STR for column 2 of GFF [e.g. NARO]...\n";
+		$err++;
+	}
+	if(! $busco_odb12 || ! -d $busco_odb12){
+		print "! missing busco lineage embryophyta_odb12 directory...\n";
+		$err++;
+	}
+	else{
+		$busco_odb12 = Personal_annotg::Fpath($wpath, $busco_odb12);
+	}
+	if(! $busco_odb9 || ! -d $busco_odb9){
+		print "! missing busco lineage embryophyta_odb9 directory...\n";
+		$err++;
+	}
+	else{
+		$busco_odb9 = Personal_annotg::Fpath($wpath, $busco_odb9);
+	}
+	if(! $rfamdb || ! -d $rfamdb){
+		print "! missing RfamDB directory...\n";
+		$err++;
+	}
+	else{
+		$rfamdb = Personal_annotg::Fpath($wpath, $rfamdb);
+	}
+	if(! $gid_digit || $gid_digit =~ /\D/ || $gid_digit =~ /\W/ || $gid_digit !~ /\d/){
+		print "! --digit_geneID will set to [5]...\n";
+		$gid_digit = 5;
+	}
+	elsif($gid_digit ne '5' || $gid_digit ne '6' || $gid_digit ne '7'){
+		print "! --digit_geneID will set to [5]...\n";
+		$gid_digit = 5;
+	}
+	if(! $anno_ver || $anno_ver =~ /\D/ || $anno_ver =~ /\W/ || $anno_ver !~ /\d/){
+		print "! --annotation_ver will set to [1]...\n";
+		$anno_ver = 1;
+	}
+	if(! $cpu || $cpu =~ /\D/ || $cpu !~ /\d/){
+		print "! --cpu will set to [32]...\n";
+		$cpu = 32;
+	}
+	if($wobraker){
+		$wobraker = "true";
+	}
+	else{
+		$wobraker = "false";
+	}
+	if(! $stop_after_ht2){
+		$stop_after_ht2 = "false";
+	}
+	else{
+		print "! --1 is invoked, stop after hisat2 align...\n";
+		$stop_after_ht2 = "true";
+	}
+	if(! $stop_after_aug){
+		$stop_after_aug = "false";
+	}
+	else{
+		print "! --2 is invoked, stop after hisat2 align...\n";
+		$stop_after_aug = "true";
+	}
+	
+	if($err > 0 || $hconfig->{err}){
+		print "\n";
+		Help(2, $ARGV[0]);
+		goto END;
+	}
+	if(! $wdir){
+		$wdir = "annotGenome_".$refseq;
+		$wdir =~ s/\.fasta//;
+		$wdir =~ s/\.fa//;
+		$wdir =~ s/_pseudomolecule//i;
+		$wdir =~ s/_pseudomol//i;
+		$wdir =~ s/Gmax_//i;
+		
+		if($wobraker && $wobraker eq 'true'){
+			$wdir .= "_woBr";
+		}
+		print "! missing --output_dir, will set to [$wdir]...\n";
+	}
+	
+	my $busco_odb12_prefix = Personal_annotg::Path2name($busco_odb12);
+	
+	#---------------------------------------------------------//
+	print "\n! checking PATH of read data...\n";
+	my $hfastqSR = Personal_annotg::Check_readdata_v2($hconfig->{RNAseq_fastq_list}{list}, $host, 1, "fastq");
+	my $hfastqDR = Personal_annotg::Check_readdata($hconfig->{ONT_direct_RNAseq}{list}, $host, 1, "fastq");
+	my $hfastqCD = Personal_annotg::Check_readdata($hconfig->{ONT_cDNAseq}{list}, $host, 1, "fastq");
+	my $hfastqIS = Personal_annotg::Check_readdata($hconfig->{ISOseq}{list}, $host, 1, "fasta");
+
+	if($hconfig->{policy} =~ /ont/ || $hconfig->{policy} =~ /isoRS/){
+		if($hconfig->{policy} =~ /ontDR/){
+			if($hfastqDR->{status} && $hfastqDR->{status} eq 'fail'){
+				print "! missing fastq or errors in [$hconfig->{ONT_direct_RNAseq}{list}]..., please check files\n";
+				goto END;
+			}
+			else{
+				my $Cnts = Personal_annotg::Getkey2($hfastqDR->{data});
+				my $num_sample = @{$Cnts};
+				if($num_sample == 1){
+					print " - ONT direct RNAseq    | [$num_sample] data, [$hconfig->{ONT_direct_RNAseq}{cpu}] CPU threads (ONT4genepredict)\n";
+				}
+				else{
+					print "! error : ONT data must be united to 1 file in prior.\n";
+					goto END;
+				}
+			}
+		}
+		if($hconfig->{policy} =~ /ontCD/){
+			if($hfastqCD->{status} && $hfastqCD->{status} eq 'fail'){
+				print "! missing fastq or errors in [$hconfig->{ONT_cDNAseq}{list}]..., please check files\n";
+				goto END;
+			}
+			else{
+				my $Cnts = Personal_annotg::Getkey2($hfastqCD->{data});
+				my $num_sample = @{$Cnts};
+				if($num_sample == 1){
+					print " - ONT cDNA RNAseq      | [$num_sample] data, [$hconfig->{ONT_cDNAseq}{cpu}] CPU threads (ONT4genepredict)\n";
+				}
+				else{
+					print "! error : ONT data must be united to 1 file in prior.\n";
+					goto END;
+				}
+			}
+		}
+		if($hconfig->{policy} =~ /isoRS/){
+			if($hfastqIS->{status} && $hfastqIS->{status} eq 'fail'){
+				print "! missing fasta or errors in [$hconfig->{ISOseq}{list}]..., please check files\n";
+				goto END;
+			}
+			else{
+				my $Cnts = Personal_annotg::Getkey2($hfastqIS->{data});
+				my $num_sample = @{$Cnts};
+				if($num_sample == 1){
+					print " - ISOseq (mRNA)        | [$num_sample] data, [$hconfig->{ISOseq}{cpu}] CPU threads (ONT4genepredict)\n";
+				}
+				else{
+					print "! error : ISOseq data must be united to 1 file in prior.\n";
+					goto END;
+				}
+			}
+		}
+		
+		if(-e $hconfig->{hint_transcript}{path}){
+			my $tmp_fname = Personal_annotg::Path2name($hconfig->{hint_transcript}{path});
+			print " - hint transcript      | $tmp_fname (ONT4genepredict)\n";
+		}
+	}
+	if($hconfig->{policy} =~ /_SR/){
+		if($hfastqSR->{status} && $hfastqSR->{status} eq 'fail'){
+			print "! missing some fastq or errors in [$hconfig->{RNAseq_fastq_list}{list}]..., please check files\n";
+			goto END;
+		}
+		else{
+			for(my $i = 0; $i < $hfastqSR->{numdata}; $i++){
+				my $Cnts = Personal_annotg::Getkey2($hfastqSR->{$i}{data});
+				my $num_sample = @{$Cnts};
+				
+				if($i == 0){
+					print " - Short read RNAseq    | dataset [$i] = [$num_sample] samples, [$hconfig->{RNAseq_fastq_list}{cpu}] threads x [$hconfig->{RNAseq_fastq_list}{nproc}] processes (Hisat2)\n";
+				}
+				else{
+					my $j = $i + 1;
+					my $htag1 = "cpu".$j;
+					my $htag2 = "nproc".$j;
+					print " - Short read RNAseq    | dataset [$i] = [$num_sample] samples, [$hconfig->{RNAseq_fastq_list}{$htag1}] threads x [$hconfig->{RNAseq_fastq_list}{$htag2}] processes (Hisat2)\n";
+				}
+			}
+		}
+	}
+	if($hconfig->{policy} =~ /_AG/){
+		if(-d $hconfig->{Augustus_species}{path}){
+			if($hconfig->{Augustus_species}{path} !~ $ver_aug){
+				print "! error : unmatched augustus version...\n";
+				print " $ver_aug != $hconfig->{Augustus_species}{path}\n";
+				goto END;
+			}
+			else{
+				print " - config species       | $hconfig->{Augustus_species}{path} (Augustus)\n";
+			}
+		}
+	}
+	if($hconfig->{policy} =~ /_GT/){
+		if(-e $hconfig->{protein_fasta_for_gth}{path}){
+			print " - protein seq hint     | $hconfig->{protein_fasta_for_gth}{path} (Genome threader)\n";
+		}
+	}
+
+	my $payload = $user.$wpath.$refseq.$dtstr;
+	my $hmackey = Personal_annotg::CommonHmacKey();
+	my $token = substr(hmac_sha256_hex($payload, $hmackey), 0, 10);
+
+	#---------------------------------------------------------//
+	print "\n! checking PATH of required programs...\n";
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "hisat2", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "minimap2", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "samtools", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "gffread", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "blastn", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "blastp", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "hmmsearch", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "makeblastdb", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "cluster_gff", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "collapse_partials", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "polish_clusters", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "spliced_bam2gff", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "busco", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "stringtie", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "blat", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "blat2hints", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, $ver_aug, $wpath, $host, $HOME, $user, $token);		# -> $hbinpath->{augustus350}
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "braker", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "gth", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "evidence_modeler", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "EVM_to_GFF3", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "interproscan", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "cmscan", $wpath, $host, $HOME, $user, $token);
+	$hbinpath = Personal_annotg::Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "tRNAscan-SE", $wpath, $host, $HOME, $user, $token);
+	
+	if($hbinpath->{err}){
+		print "! abort script due to missing program(s) or version inconsistency...\n";
+		goto END;
+	}
+	
+	print "\n! All programs found (looks good)\n";
+
+	#---------------------------------------------------------//
+	Personal_annotg::MkDir($wdir);
+	chdir $wdir;
+	$refseq = Personal_annotg::LnFile($refseq);
+	$config = Personal_annotg::CpFile($config);
+	
+	Personal_annotg::Hash2apppath($apppath_list, $hbinpath);
+
+	my $subdir1 = "ont4genepredict";
+	my $subdir2 = "hisat2_alignment";
+	my $subdir3 = "augustus";
+	my $subdir4 = "braker3";		# changed if not --wo_braker
+	my $subdir5 = "gth";
+	my $subdir6 = "EVM";
+	my $subdir7 = "mergeGff";
+	my $subdir7spl = "mergeGff_suppl";
+	my $subdir8 = "smallRNAscan";
+	my $subdir9 = "finaljoin";
+
+	my $rgff1 = "./$subdir1/ont4genepredict_predicted_genes.gff3";
+	my $rgtf2 = "./$subdir2/stringtie_RNAseq.gtf";
+	my $rgff2 = "./$subdir2/stringtie_RNAseq.gff";
+	my $rgff2b = "./$subdir2/stringtie_RNAseq_rev.gff";
+	my $rgff2c = "./$subdir2/stringtie_RNAseq_wotr.gff";
+	my $rtpm2 = "./$subdir2/stringtie_FPKM_TPM_RNAseq.tsv";
+	my $rgff2_transcript = "./$subdir2/stringtie_RNAseq_transcript.fasta";
+	my $rblathint = "./$subdir2/hint.E.gff";
+	my $combined_rblathint = "./$subdir2/combined_hint.E.gff";
+	my $combined_rgff2 = "./$subdir2/stringtie_RNAseq_combined.gff";
+	my $rgff3 = "./$subdir3/augustus_clean.gff3";
+	my $rgff4a = "./$subdir4/braker.gff3";			# changed if not --wo_braker
+	my $rgff4b = "./$subdir4/braker_rev.gff";		# changed if not --wo_braker
+	my $rgff5 = "./$subdir5/gth.gff";
+	my $rgff6 = "./$subdir6/evm.gff";
+	my $rtpmd = "./$subdir6/stringtie_TPM_gene.csv";
+	my $rgff7 = "./$subdir7/merged_annotation.gff";
+	my $rgff7r1 = "./$subdir7/merged_annotation_fixconflictChr.gff3";
+	my $rgff7r2 = "./$subdir7/merged_annotation_fixconflictChr_fixconflictPos.gff3";
+	my $rgff7r3 = "./$subdir7spl/merged_annotation_addsupple.gff3";
+	my $rgff7r4 = "./$subdir7spl/merged_annotation_addsupple_fixconflictChr.gff3";
+	my $rgff7r5 = "./$subdir7spl/merged_annotation_addsupple_fixconflictChr_fixconflictPos.gff3";
+	my $rgff7s = "./$subdir7spl/supplement.gff3";
+	my $rgff8 = "./$subdir8/smallRNA.gff";
+	my $rgff_nc = "./$subdir1/AttachORFinfo_1/candidate_noncoding_transcripts.gff3";
+
+	my $judge_bam = "yet";
+	my $BAM = [];
+	my $GTF = [];
+	my $GFF = [];
+	my $HTE = [];
+	my $BST = [];
+
+	if($only_gth){
+		print "\n - jumping to genome threader as --9 is invoked.\n";
+		goto GTH;
+	}
+
+	my $proc_flag = "on";
+	Personal_annotg::Set_sw($proc_sw);
+
+	if($hconfig->{policy} =~ /ont/ || $hconfig->{policy} =~ /isoRS/){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.1] ont4genepredict\n";
+		my $logf = "log_ont4genepredict.txt";
+		
+		unless(-e $rgff1){
+			my $cmd = "";
+			if($hconfig->{policy} =~ /ontDR/ && $hconfig->{policy} =~ /ontCD/ && $hconfig->{policy} =~ /isoRS/){
+				my $str_fqDR = Personal_annotg::OnlyOneFQ($hfastqDR->{data});
+				my $str_fqCD = Personal_annotg::OnlyOneFQ($hfastqCD->{data});
+				my $str_fqIS = Personal_annotg::OnlyOneFQ($hfastqIS->{data});
+				$str_fqDR = Personal_annotg::LnFile($str_fqDR);
+				$str_fqCD = Personal_annotg::LnFile($str_fqCD);
+				$str_fqIS = Personal_annotg::LnFile($str_fqIS);
+				$cmd = "$hbinpath->{ont4genepredict} -g $refseq -d $str_fqDR -r $str_fqCD -i $str_fqIS -o $subdir1 --cpu $hconfig->{ONT_direct_RNAseq}{cpu}";
+			}
+			elsif($hconfig->{policy} =~ /ontDR/ && $hconfig->{policy} =~ /ontCD/){
+				my $str_fqDR = Personal_annotg::OnlyOneFQ($hfastqDR->{data});
+				my $str_fqCD = Personal_annotg::OnlyOneFQ($hfastqCD->{data});
+				$str_fqDR = Personal_annotg::LnFile($str_fqDR);
+				$str_fqCD = Personal_annotg::LnFile($str_fqCD);
+				$cmd = "$hbinpath->{ont4genepredict} -g $refseq -d $str_fqDR -r $str_fqCD -o $subdir1 --cpu $hconfig->{ONT_direct_RNAseq}{cpu}";
+			}
+			elsif($hconfig->{policy} =~ /ontDR/ && $hconfig->{policy} =~ /isoRS/){
+				my $str_fqDR = Personal_annotg::OnlyOneFQ($hfastqDR->{data});
+				my $str_fqIS = Personal_annotg::OnlyOneFQ($hfastqIS->{data});
+				$str_fqDR = Personal_annotg::LnFile($str_fqDR);
+				$str_fqIS = Personal_annotg::LnFile($str_fqIS);
+				$cmd = "$hbinpath->{ont4genepredict} -g $refseq -d $str_fqDR -i $str_fqIS -o $subdir1 --cpu $hconfig->{ONT_direct_RNAseq}{cpu}";
+			}
+			elsif($hconfig->{policy} =~ /ontCD/ && $hconfig->{policy} =~ /isoRS/){
+				my $str_fqCD = Personal_annotg::OnlyOneFQ($hfastqCD->{data});
+				my $str_fqIS = Personal_annotg::OnlyOneFQ($hfastqIS->{data});
+				$str_fqCD = Personal_annotg::LnFile($str_fqCD);
+				$str_fqIS = Personal_annotg::LnFile($str_fqIS);
+				$cmd = "$hbinpath->{ont4genepredict} -g $refseq -r $str_fqCD -i $str_fqIS -o $subdir1 --cpu $hconfig->{ONT_direct_RNAseq}{cpu}";
+			}
+			elsif($hconfig->{policy} =~ /ontDR/){
+				my $str_fqDR = Personal_annotg::OnlyOneFQ($hfastqDR->{data});
+				$str_fqDR = Personal_annotg::LnFile($str_fqDR);
+				$cmd = "$hbinpath->{ont4genepredict} -g $refseq -d $str_fqDR -o $subdir1 --cpu $hconfig->{ONT_direct_RNAseq}{cpu}";
+			}
+			elsif($hconfig->{policy} =~ /ontCD/){
+				my $str_fqCD = Personal_annotg::OnlyOneFQ($hfastqCD->{data});
+				$str_fqCD = Personal_annotg::LnFile($str_fqCD);
+				$cmd = "$hbinpath->{ont4genepredict} -g $refseq -r $str_fqCD -o $subdir1 --cpu $hconfig->{ONT_cDNAseq}{cpu}";
+			}
+			elsif($hconfig->{policy} =~ /isoRS/){
+				my $str_fqIS = Personal_annotg::OnlyOneFQ($hfastqIS->{data});
+				$str_fqIS = Personal_annotg::LnFile($str_fqIS);
+				$cmd = "$hbinpath->{ont4genepredict} -g $refseq -i $str_fqIS -o $subdir1 --cpu $hconfig->{ISOseq}{cpu}";
+			}
+			
+			if($hconfig->{hint_transcript}{path}){
+				if(! -e $hconfig->{hint_transcript}{path} && -e "$wpath/$hconfig->{hint_transcript}{path}"){
+					$hconfig->{hint_transcript}{path} = "$wpath/$hconfig->{hint_transcript}{path}";
+				}
+				if(-e $hconfig->{hint_transcript}{path}){
+					$hconfig->{hint_transcript}{path} = Personal_annotg::LnFile($hconfig->{hint_transcript}{path});
+					$cmd .= " -a $hconfig->{hint_transcript}{path}";
+				}
+			}
+			$cmd .= " --sif $hbinpath->{container_sif} --expect_numgene $expect_numgene -y $busco_odb9";
+			
+			print "! cmd=[$cmd]\n";
+			my $sh = "cmd_ont4genepredict.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! running ont4genepredict... (may take a while)\n";
+			print "! progress log = [tail -f $wpath/$wdir/$logf]\n";
+			if(system("bash $sh > $logf 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				print "! done.\n";
+			}
+		}
+		else{
+			print "! [$rgff1] already present, skip ont4genepredict...\n";
+		}
+		
+		Personal_annotg::Read_log_ont($logf);
+		
+		chdir "./ont4genepredict";
+		my $rpep = "ont4genepredict_predicted_genes_proteins.fasta";
+		my $log_busco = "log_busco.txt";
+		my $judge_busco = "yet";
+		if(-e $log_busco){
+			$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+		}
+		if($judge_busco eq 'yet'){
+			my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $rpep $cpu > $log_busco 2>&1";
+			print "! running busco...\n";
+			if(system($cmd_busco) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				if(-e $log_busco){
+					$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+				}
+			}
+		}
+		
+		$rpep =~ s/\.fasta//;
+		my $busco_fulltable = "$wpath/$wdir/$subdir1/busco5_".$rpep."_protein/run_".$busco_odb12_prefix."/full_table.tsv";
+		my $rgffeach_path = "$wpath/$wdir/".$rgff1;
+		push(@{$BST}, "$subdir1\t$busco_fulltable\t$rgffeach_path");
+		
+		my @GB0 = glob("*/*.sam*");
+		my @GB1 = glob("*/*.bam*");
+		if(@GB0){
+			system("rm */*.sam* > /dev/null 2>&1");
+		}
+		if(@GB1){
+			system("rm */*.bam* > /dev/null 2>&1");
+		}
+		chdir "../";
+	}
+
+	$proc_flag = Personal_annotg::Read_sw($proc_sw, 'hisat2');
+	if($proc_flag eq 'off'){
+		print "! wating for sw=on for hisat2...\n";
+		while(-e $proc_sw){
+			$proc_flag = Personal_annotg::Read_sw($proc_sw, 'hisat2');
+			if($proc_flag eq 'on'){
+				last;
+			}
+			sleep(300);
+		}
+	}
+
+	if($hconfig->{policy} =~ /_SR/){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.2] Short read RNA-seq alignment\n";
+		my $logb = "log_blat2hint.txt";
+		
+		Personal_annotg::MkDir($subdir2);
+		
+		my @RDAT = split(/\;/, $hconfig->{RNAseq_fastq_list}{list});
+		my $nrnaseq = 0;
+		foreach my $rnaseq_list (@RDAT){
+			if(! -e $rnaseq_list){
+				if(-e "$wpath/$rnaseq_list"){
+					$rnaseq_list = "$wpath/$rnaseq_list";
+				}
+				if(! -e $rnaseq_list){
+					print "! error : unable to find [$rnaseq_list]\n";
+					goto END;
+				}
+			}
+			my $BAMtmp = [];
+			my $GTFtmp = [];
+			$nrnaseq++;
+			
+			my $htag1 = "cpu";
+			my $htag2 = "nproc";
+			if($nrnaseq > 1){
+				$htag1 = "cpu".$nrnaseq;
+				$htag2 = "nproc".$nrnaseq;
+				
+				$rgtf2 = "./$subdir2/stringtie_RNAseq_".$nrnaseq.".gtf";
+				$rgff2 = "./$subdir2/stringtie_RNAseq_".$nrnaseq.".gff";
+				$rgff2b = "./$subdir2/stringtie_RNAseq_rev_".$nrnaseq.".gff";
+				$rgff2c = "./$subdir2/stringtie_RNAseq_wotr_".$nrnaseq.".gff";
+				$rtpm2 = "./$subdir2/stringtie_FPKM_TPM_RNAseq_".$nrnaseq.".tsv";
+				$rgff2_transcript = "./$subdir2/stringtie_RNAseq_transcript_".$nrnaseq.".fasta";
+				$rblathint = "./$subdir2/hint.E_".$nrnaseq.".gff";
+			}
+			
+			my $logf = "log_ht2batch_".$nrnaseq.".txt";
+			chdir $subdir2;
+			Personal_annotg::LnFile($refseq);
+			
+			($judge_bam, $BAMtmp, $GTFtmp) = Personal_annotg::CheckBAM($rnaseq_list);
+			
+			if($judge_bam eq 'yet'){
+				my $cmd = "$hbinpath->{ht2_batch} $hbinpath->{container_sif} runall -r $refseq -g null -s $rnaseq_list -a 0016 --qc n -t $hconfig->{RNAseq_fastq_list}{$htag1} -p $hconfig->{RNAseq_fastq_list}{$htag2} --1 $wpath";
+				print "! cmd=[$cmd]\n";
+				my $sh = "cmd_ht2batch_".$nrnaseq.".sh";
+				Personal_annotg::SAVE($sh, $cmd, "null");
+				
+				print "! running ht2_batch... (may take a while)\n";
+				print "! progress log = [tail -f $wpath/$wdir/$logf]\n";
+				if(system("bash $sh > ../$logf 2>&1") != 0){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+				else{
+					print "! done.\n";
+				}
+			}
+			else{
+				print "! [$judge_bam] bam, gtf files already present, skip read alignment...\n";
+			}
+			($judge_bam, $BAMtmp, $GTFtmp) = Personal_annotg::CheckBAM($rnaseq_list);
+			chdir "../";
+			
+		#	Personal_annotg::Rm($rgff2);
+		#	Personal_annotg::Rm($rgff2b);
+		#	Personal_annotg::Rm($rgff2c);
+		#	Personal_annotg::Rm($rgff2_transcript);
+		#	Personal_annotg::Rm($rblathint);
+			
+			my $gtf_str = "./$subdir2/".join(" ./$subdir2/", @{$GTFtmp});
+			my $stcmd1 = "$hbinpath->{stringtie} --merge $gtf_str -o $rgtf2";
+			my $stcmd2 = "$hbinpath->{gffread} -E $rgtf2 -o- > $rgff2";
+			my $stcmd3 = "$hbinpath->{Gff3_add_gene_rows} $rgff2 $rgff2b pipe";
+			my $stcmd4 = "$hbinpath->{gffread} $rgff2 -g $refseq -w $rgff2_transcript > /dev/null 2>&1";
+			
+			if(! -e $rgtf2){
+				print "! generating [$rgtf2] based on [$judge_bam] gtf...\n";
+				if(system($stcmd1) != 0){
+					print "! failed, abort script due to error...\n";
+					print "! cmd=[$stcmd1]\n";
+					goto END;
+				}
+			}
+			else{
+				print "! [$rgtf2] already present, skip stringtie merge...\n";
+			}
+			if(! -e $rgff2b){
+				print "! converting [$rgtf2] to [$rgff2]...\n";
+				if(system($stcmd2) != 0){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+				if(system($stcmd3) != 0){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+			}
+			else{
+				print "! [$rgff2b] already present, skip conversion...\n";
+			}
+			if(! -e $rgff2c){
+				print "! converting to [$rgff2c]...\n";
+				if(system("cat $rgff2b | grep -v '#' | grep -v gene | grep -v transcript | grep -v tss > $rgff2c") != 0){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+			}
+			
+			if(! -e $rgff2_transcript){
+				print "! gffread [$rgff2] to [$rgff2_transcript]...\n";
+				if(system($stcmd4) != 0){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+				if(! -e $rgff2_transcript){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+			}
+			else{
+				print "! [$rgff2_transcript] already present, skip gffread...\n";
+			}
+			Personal_annotg::Purge_STtranscripts($rgff2_transcript, 50 * 1000);
+			
+			chdir $subdir2;
+			my $tmpbin_blat = Personal_annotg::Space2comma($hbinpath->{blat});
+			my $tmpbin_blat2hint = Personal_annotg::Space2comma($hbinpath->{blat2hints});
+			my $fname_rblathint = Personal_annotg::Path2name($rblathint);
+			my $fname_rgff2_transcript = Personal_annotg::Path2name($rgff2_transcript);
+			
+			if(-e $fname_rgff2_transcript){
+				if(! -e $fname_rblathint){
+					my $cmd = "$hbinpath->{run_blat} $tmpbin_blat $tmpbin_blat2hint $refseq $fname_rgff2_transcript $fname_rblathint 99 $cpu";
+					my $sh = "cmd_blat2hint.sh";
+					Personal_annotg::SAVE($sh, $cmd, "null");
+					
+					print "! running blat to obtain hint...\n";
+					print "! progress log = [tail -f $wpath/$wdir/$logb]\n";
+					if(system("bash $sh > ../$logb 2>&1") != 0){
+						print "! failed, abort script due to error...\n";
+						goto END;
+					}
+					else{
+						print "! done.\n";
+					}
+				}
+				else{
+					print "! [$fname_rblathint] already present, skip blat2hint...\n";
+				}
+			}
+			
+			$BAM = Personal_annotg::NrAddArray($BAM, $BAMtmp);
+			$GTF = Personal_annotg::NrAddArray($GTF, $GTFtmp);
+			chdir "../";
+			
+			push(@{$HTE}, $rblathint);
+			push(@{$GFF}, $rgff2b);
+		}
+		
+		if(@{$HTE}){
+			my $num_hints = @{$HTE};
+			if($num_hints == 1){
+				$combined_rblathint = $rblathint;
+			}
+			else{
+	#			Personal_annotg::Rm($combined_rblathint);
+				
+				if(! -e $combined_rblathint){
+					foreach my $rhints (@{$HTE}){
+						if(! -e $rhints){
+							print "! error: unable to find [$rhints]...\n";
+							goto END;
+						}
+						system("cat $rhints | grep -v '#' >> $combined_rblathint");
+					}
+				}
+				else{
+					print "! [$combined_rblathint] already presents...\n";
+				}
+			}
+		}
+		if(@{$GFF}){
+			my $num_hints = @{$GFF};
+			if($num_hints == 1){
+				$combined_rgff2 = $rgff2b;
+			}
+			else{
+	#			Personal_annotg::Rm($combined_rgff2);
+				
+				if(! -e $combined_rgff2){
+					my $gff2_str = join(",", @{$GFF});
+					my $cmdcat = "$hbinpath->{Gff3_combineFiles} $gff2_str pipe $combined_rgff2 u > log_gff_combine.txt 2>&1";
+					print "! cmd=[$cmdcat]\n";
+					if(system($cmdcat) != 0){
+						print "! failed, abort script due to error...\n";
+						goto END;
+					}
+				}
+				else{
+					print "! [$combined_rgff2] already presents...\n";
+				}
+			}
+		}
+	}
+
+	if($stop_after_ht2 eq 'true'){
+		goto END;
+	}
+
+	$proc_flag = Personal_annotg::Read_sw($proc_sw, 'augustus');
+	if($proc_flag eq 'off'){
+		print "! wating for sw=on for augustus...\n";
+		while(-e $proc_sw){
+			$proc_flag = Personal_annotg::Read_sw($proc_sw, 'augustus');
+			if($proc_flag eq 'on'){
+				last;
+			}
+			sleep(300);
+		}
+	}
+
+	if($hconfig->{policy} =~ /_AG/){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.3] Gene prediction with Augustus (no RNAseq hints)\n";
+		if(! -e $hconfig->{Augustus_species}{path} && -e "$wpath/$hconfig->{Augustus_species}{path}"){
+			$hconfig->{Augustus_species}{path} = "$wpath/$hconfig->{Augustus_species}{path}";
+		}
+		print "! parameters = [$hconfig->{Augustus_species}{path}]\n";
+		my $loga = "log_augustus.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		
+		Personal_annotg::MkDir($subdir3);
+		chdir $subdir3;
+		Personal_annotg::LnFile($refseq);
+		
+		my $tmpbin_aug = Personal_annotg::Space2comma($hbinpath->{augustus350});
+		my $tmpbin_gffread = Personal_annotg::Space2comma($hbinpath->{gffread});
+		my $tmp_rgff = Personal_annotg::Path2name($rgff3);
+		
+		if(! -e $tmp_rgff){
+			my $cmd = "$hbinpath->{run_augustus} $tmpbin_aug $tmpbin_gffread $ver_aug $refseq $hconfig->{Augustus_species}{path} null $hconfig->{Augustus_species}{cpu} n y y";
+			my $sh = "cmd_augustus.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! running augustus with [$hconfig->{Augustus_species}{cpu}] threads... (may take a while)\n";
+			print "! progress log = [tail -f $wpath/$wdir/$loga]\n";
+			if(system("bash $sh > ../$loga 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		else{
+			print "! [$tmp_rgff] already present, skip augustus...\n";
+		}
+		
+		if(-e $tmp_rgff && ! -e $logs){
+			my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgff pipe > /dev/null 2>&1";
+			print "! summarizing [$tmp_rgff]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		if(-e $logs){
+			Personal_annotg::Read_Gff3_create_summary($logs);
+		}
+		
+		my $rpep = "augustus_protein.fasta";
+		my $log_busco = "log_busco.txt";
+		my $judge_busco = "yet";
+		if(-e $log_busco){
+			$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+		}
+		if($judge_busco eq 'yet'){
+			my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $rpep $cpu > $log_busco 2>&1";
+			print "! running busco...\n";
+			if(system($cmd_busco) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				if(-e $log_busco){
+					$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+				}
+			}
+		}
+		
+		$rpep =~ s/\.fasta//;
+		my $busco_fulltable = "$wpath/$wdir/$subdir3/busco5_".$rpep."_protein/run_".$busco_odb12_prefix."/full_table.tsv";
+		my $rgffeach_path = "$wpath/$wdir/".$rgff3;
+		push(@{$BST}, "$subdir3\t$busco_fulltable\t$rgffeach_path");
+		
+		my @GB0 = glob("_tmp*");
+		if(@GB0){
+			system("rm -R _tmp* > /dev/null 2>&1");
+		}
+		chdir "../";
+	}
+
+	if($stop_after_aug eq 'true'){
+		goto END;
+	}
+
+	$proc_flag = Personal_annotg::Read_sw($proc_sw, 'braker');
+	if($proc_flag eq 'off'){
+		print "! wating for sw=on for braker...\n";
+		while(-e $proc_sw){
+			$proc_flag = Personal_annotg::Read_sw($proc_sw, 'braker');
+			if($proc_flag eq 'on'){
+				last;
+			}
+			sleep(300);
+		}
+	}
+
+	if($wobraker eq 'false' && $hconfig->{policy} =~ /_SR/ && $hconfig->{policy} =~ /_AG/ && @{$BAM}){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.4] Gene prediction with Braker3 (use RNAseq hints)\n";
+		my $logbr = "log_braker3.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		
+		Personal_annotg::MkDir($subdir4);
+		
+		if(! -e $rgff4a){
+			my @CFGD = split(/\//, $hconfig->{Augustus_species}{path});
+			my $nCD = @CFGD;
+			my $spname = $CFGD[$nCD - 1];
+			pop(@CFGD);
+			pop(@CFGD);
+			my $aug_config_path = join("/", @CFGD);
+			my $aug_bin_path = Personal_annotg::Sing2Binpath($hbinpath->{augustus350});
+			my $aug_src_path = $aug_bin_path;
+			$aug_src_path =~ s/bin/scripts/;
+			
+			my $tmpbin_braker = $hbinpath->{braker};
+			$tmpbin_braker =~ s/LC_ALL=C //;
+			my @BIN = split(/--bind/, $tmpbin_braker);
+			$tmpbin_braker = $BIN[0]."--bind".$BIN[1];
+			$tmpbin_braker = "LC_ALL=C GENEMARK_PATH=/usr/local/gmes_linux_64_4 TSEBRA_PATH=/usr/local/TSEBRA/bin AUGUSTUS_CONFIG_PATH=$aug_config_path AUGUSTUS_BIN_PATH=$aug_bin_path AUGUSTUS_SCRIPTS_PATH=$aug_src_path ".$tmpbin_braker;
+			
+			my $bam_str = "./$subdir2/".join(",./$subdir2/", @{$BAM});
+			my $cmd = "$tmpbin_braker --genome=$refseq --bam=$bam_str --workingdir=$subdir4 --gff3 --threads $hconfig->{Augustus_species}{cpu}";
+			my $sh = "cmd_braker3.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! running braker with [$hconfig->{Augustus_species}{cpu}] threads... (may take a while)\n";
+			print "! progress log = [tail -f $wpath/$wdir/$subdir4/braker.log]\n";
+			if(system("bash $sh > $logbr 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				system("cat ./braker3/errors/GeneMark-ET.stderr");
+				goto END;
+			}
+		}
+		else{
+			print "! [$rgff4a] already present, skip braker3...\n";
+		}
+		
+		chdir $subdir4;
+		my $tmp_rgffa = Personal_annotg::Path2name($rgff4a);
+		my $tmp_rgffb = Personal_annotg::Path2name($rgff4b);
+		if(! -e $tmp_rgffb){
+			my $cmd = "$hbinpath->{Gff3_changeprefix} $tmp_rgffa brg n 5 null 1 pipe > /dev/null 2>&1";
+			print "! convert to [$tmp_rgffb]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		else{
+			print "! [$rgff4b] already present, skip revise ID...\n";
+		}
+		if(-e $tmp_rgffb && ! -e $logs){
+			my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgffb pipe > /dev/null 2>&1";
+			print "! summarizing [$tmp_rgffb]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		if(-e $logs){
+			Personal_annotg::Read_Gff3_create_summary($logs);
+		}
+		
+		my $rpep = "braker_rev_proteins.fasta";
+		if(! -e $rpep){
+			my $cmd = "$hbinpath->{gffread} $tmp_rgffb -g ../$refseq -y $rpep";
+			print "! cmd=[$cmd]\n";
+			if(system("$cmd") != 0){
+				print "! failed.\n";
+				goto END;
+			}
+		}
+		
+		my $log_busco = "log_busco.txt";
+		my $judge_busco = "yet";
+		if(-e $log_busco){
+			$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+		}
+		if($judge_busco eq 'yet'){
+			my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $rpep $cpu > $log_busco 2>&1";
+			print "! running busco...\n";
+			if(system($cmd_busco) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				if(-e $log_busco){
+					$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+				}
+			}
+		}
+		
+		$rpep =~ s/\.fasta//;
+		my $busco_fulltable = "$wpath/$wdir/$subdir4/busco5_".$rpep."_protein/run_".$busco_odb12_prefix."/full_table.tsv";
+		my $rgffeach_path = "$wpath/$wdir/".$rgff4b;
+		push(@{$BST}, "$subdir4\t$busco_fulltable\t$rgffeach_path");
+		
+		chdir "../";
+	}
+	elsif($hconfig->{policy} =~ /_AG/ && -e $combined_rblathint){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.4] Gene prediction with Augustus (use RNAseq hints)\n";
+		my $loga = "log_aughints.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		
+		$subdir4 = "augwithhints";
+		$rgff4a = "./$subdir4/augustus_clean.gff3";
+		$rgff4b = "./$subdir4/augustus_clean_rev.gff";
+		
+		Personal_annotg::MkDir($subdir4);
+		chdir $subdir4;
+		Personal_annotg::LnFile($refseq);
+		
+		my $tmpbin_aug = Personal_annotg::Space2comma($hbinpath->{augustus350});
+		my $tmpbin_gffread = Personal_annotg::Space2comma($hbinpath->{gffread});
+		my $tmp_rgffa = Personal_annotg::Path2name($rgff4a);
+		my $tmp_rgffb = Personal_annotg::Path2name($rgff4b);
+		
+		if(! -e $tmp_rgffa){
+			my $cmd = "$hbinpath->{run_augustus} $tmpbin_aug $tmpbin_gffread $ver_aug $refseq $hconfig->{Augustus_species}{path} $combined_rblathint $hconfig->{Augustus_species}{cpu} n y y";
+			my $sh = "cmd_aughints.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! running augustus+hints with [$hconfig->{Augustus_species}{cpu}] threads... (may take a while)\n";
+			print "! progress log = [tail -f $wpath/$wdir/$loga]\n";
+	#		if(system("bash $sh > ../$loga 2>&1") != 0){
+	#			print "! failed, abort script due to error...\n";
+	#			goto END;
+	#		}
+		}
+		else{
+			print "! [$tmp_rgffa] already present, skip augustus...\n";
+		}
+		
+		if(! -e $tmp_rgffb){
+			my $cmd = "$hbinpath->{Gff3_changeprefix} $tmp_rgffa ahg n 5 null 1 pipe > /dev/null 2>&1";
+			print "! convert to [$tmp_rgffb]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		else{
+			print "! [$rgff4b] already present, skip revise ID...\n";
+		}
+		if(-e $tmp_rgffb && ! -e $logs){
+			my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgffb pipe > /dev/null 2>&1";
+			print "! summarizing [$tmp_rgffb]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		if(-e $logs){
+			Personal_annotg::Read_Gff3_create_summary($logs);
+		}
+		
+		my $rpep = "augustus_protein.fasta";
+		my $log_busco = "log_busco.txt";
+		my $judge_busco = "yet";
+		if(-e $log_busco){
+			$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+		}
+		if($judge_busco eq 'yet'){
+			my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $rpep $cpu > $log_busco 2>&1";
+			print "! running busco...\n";
+			if(system($cmd_busco) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				if(-e $log_busco){
+					$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+				}
+			}
+		}
+		
+		$rpep =~ s/\.fasta//;
+		my $busco_fulltable = "$wpath/$wdir/$subdir4/busco5_".$rpep."_protein/run_".$busco_odb12_prefix."/full_table.tsv";
+		my $rgffeach_path = "$wpath/$wdir/".$rgff4b;
+		push(@{$BST}, "$subdir4\t$busco_fulltable\t$rgffeach_path");
+		
+		my @GB0 = glob("_tmp*");
+		if(@GB0){
+			system("rm -R _tmp* > /dev/null 2>&1");
+		}
+		chdir "../";
+	}
+	else{
+		print "! error : unable to run braker or augustus with RNAseq hint, abort scrip...\n";
+		goto END;
+	}
+
+	$proc_flag = Personal_annotg::Read_sw($proc_sw, 'gth');
+	if($proc_flag eq 'off'){
+		print "! wating for sw=on for gth...\n";
+		while(-e $proc_sw){
+			$proc_flag = Personal_annotg::Read_sw($proc_sw, 'gth');
+			if($proc_flag eq 'on'){
+				last;
+			}
+			sleep(300);
+		}
+	}
+
+	GTH:{
+		my $GTHjump = 1;
+	}
+
+	if($hconfig->{policy} =~ /_GT/){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.5] Gene prediction with Genome threader\n";
+		my $loggt = "log_gth.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		
+		Personal_annotg::MkDir($subdir5);
+		chdir $subdir5;
+		Personal_annotg::LnFile($refseq);
+		if(! -e $hconfig->{protein_fasta_for_gth}{path} && -e "$wpath/$hconfig->{protein_fasta_for_gth}{path}"){
+			$hconfig->{protein_fasta_for_gth}{path} = "$wpath/$hconfig->{protein_fasta_for_gth}{path}";
+		}
+		my $prothints = Personal_annotg::LnFile($hconfig->{protein_fasta_for_gth}{path});
+		my $pref_prothints = Personal_annotg::File2prefix($prothints);
+		
+		my $tmpbin_gth = Personal_annotg::Space2comma($hbinpath->{gth});
+		my $tmp_rgff = Personal_annotg::Path2name($rgff5);
+		
+		if(! -e $tmp_rgff){
+			my $cmd = "$hbinpath->{run_gth2gff} $tmpbin_gth $refseq $prothints $tmp_rgff $hconfig->{protein_fasta_for_gth}{cpu}";
+			my $sh = "cmd_gth.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! running gth with [$hconfig->{protein_fasta_for_gth}{cpu}] threads... (may take a while)\n";
+			print "! progress log = [tail -f $wpath/$wdir/$loggt]\n";
+			if(system("bash $sh > ../$loggt 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		else{
+			print "! [$rgff5] already present, skip gth...\n";
+		}
+		
+		my @GB0 = glob("tmp*");
+		my @GB1 = glob("_cmd_gth_q-*");
+		my @GB2 = glob("$pref_prothints.*.fa");
+		if(@GB0){
+			system("rm -R tmp* > /dev/null 2>&1");
+		}
+		if(@GB1){
+			system("rm -R _cmd_gth_q-* > /dev/null 2>&1");
+		}
+		if(@GB2){
+			system("rm -R $pref_prothints.*.fa > /dev/null 2>&1");
+		}
+		
+		if(-e $tmp_rgff){
+			if(! -e $logs){
+				my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgff pipe > /dev/null 2>&1";
+				print "! summarizing [$tmp_rgff]...\n";
+				if(system($cmd) != 0){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+			}
+			if(-e $logs){
+				Personal_annotg::Read_Gff3_create_summary($logs);
+			}
+			
+			my $rpep = "gth_protein.fasta";
+			if(! -e $rpep){
+				my $cmd = "$hbinpath->{gffread} $tmp_rgff -g ../$refseq -y $rpep";
+				print "! cmd=[$cmd]\n";
+				if(system("$cmd") != 0){
+					print "! failed.\n";
+					goto END;
+				}
+			}
+			
+			my $log_busco = "log_busco.txt";
+			my $judge_busco = "yet";
+			if(-e $log_busco){
+				$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+			}
+			if($judge_busco eq 'yet'){
+				my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $rpep $cpu > $log_busco 2>&1";
+				print "! running busco...\n";
+				if(system($cmd_busco) != 0){
+					print "! failed, abort script due to error...\n";
+					goto END;
+				}
+				else{
+					if(-e $log_busco){
+						$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+					}
+				}
+			}
+			
+			$rpep =~ s/\.fasta//;
+			my $busco_fulltable = "$wpath/$wdir/$subdir5/busco5_".$rpep."_protein/run_".$busco_odb12_prefix."/full_table.tsv";
+			my $rgffeach_path = "$wpath/$wdir/".$rgff5;
+			push(@{$BST}, "$subdir5\t$busco_fulltable\t$rgffeach_path");
+		}
+		else{
+			print "! [$tmp_rgff] not generated possibly due to the absence of alignment.\n";
+		}
+		chdir "../";
+	}
+
+	if($only_gth){
+		goto END;
+	}
+
+	$proc_flag = Personal_annotg::Read_sw($proc_sw, 'EVM');
+	if($proc_flag eq 'off'){
+		print "! wating for sw=on for EVM...\n";
+		while(-e $proc_sw){
+			$proc_flag = Personal_annotg::Read_sw($proc_sw, 'EVM');
+			if($proc_flag eq 'on'){
+				last;
+			}
+			sleep(300);
+		}
+	}
+
+	print "\n! checking files...\n";
+	my $cnt_pre = 0;
+	if(-e $combined_rgff2){
+		print " - found [$combined_rgff2]\n";
+		$cnt_pre++;
+	}
+	if(-e $rgff3){
+		print " - found [$rgff3]\n";
+		$cnt_pre++;
+	}
+	if(-e $rgff4b){
+		print " - found [$rgff4b]\n";
+		$cnt_pre++;
+	}
+	if(-e $rgff5){
+		print " - found [$rgff5]\n";
+		$cnt_pre++;
+	}
+
+	if($cnt_pre == 4){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.6] Integrate Gff with EVM\n";
+		my $logev = "log_evm.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		my $logf = "log_ht2batch_part2.txt";
+		my $logf2 = "log_bindTPM.txt";
+		
+		Personal_annotg::MkDir($subdir6);
+		my $gffab = "combined_abinitio.gff";
+		system("cp $rgff3 ./$subdir6/$gffab");
+		system("cat $rgff4b | grep --binary-files=text -v \'#\' >> ./$subdir6/$gffab");
+		
+		chdir $subdir6;
+		Personal_annotg::LnFile($refseq);
+		$combined_rgff2 = Personal_annotg::LnFile("../$combined_rgff2");
+		$rgff5 = Personal_annotg::LnFile("../$rgff5");
+		
+		my $set_weight = "weight_params.txt";
+		Personal_annotg::SetEVMweights($set_weight);
+		
+		my $tmpbin_evm = Personal_annotg::Space2comma($hbinpath->{evidence_modeler});
+		my $tmpbin_evm2gff = Personal_annotg::Space2comma($hbinpath->{EVM_to_GFF3});
+		my $tmp_rgff = Personal_annotg::Path2name($rgff6);
+		my $tpm_table = Personal_annotg::Path2name($rtpmd);
+		
+		my $cpu_evm = $cpu;
+	#	if($host =~ /554p/ && $cpu_evm > 12){
+	#		$cpu_evm = 12;
+	#		print "! CPU threads -> [$cpu_evm]\n";
+	#	}
+	#	elsif($host =~ /654p/ && $cpu_evm > 12){
+	#		$cpu_evm = 12;
+	#		print "! CPU threads -> [$cpu_evm]\n";
+	#	}
+	#	elsif($cpu_evm > 24){
+		if($cpu_evm > 24){
+			$cpu_evm = 24;
+			print "! CPU threads -> [$cpu_evm]\n";
+		}
+		
+		if(! -e $tmp_rgff){
+			my $cmd = "$hbinpath->{run_EVM} $tmpbin_evm $tmpbin_evm2gff $refseq $gffab $combined_rgff2 $rgff5 $set_weight $tmp_rgff $cpu_evm";
+			my $sh = "cmd_evm.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! running gth with [$cpu_evm] threads... (may take a while)\n";
+			print "! progress log = [tail -f $wpath/$wdir/$logev]\n";
+			if(system("bash $sh > ../$logev 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		else{
+			print "! [$rgff6] already present, skip gth...\n";
+		}
+		
+		my @GB0 = glob("_tmp*");
+		if(@GB0){
+			system("rm -R _tmp*");
+		}
+		
+		if(-e $tmp_rgff && ! -e $logs){
+			my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgff pipe > /dev/null 2>&1";
+			print "! summarizing [$tmp_rgff]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		if(-e $logs){
+			Personal_annotg::Read_Gff3_create_summary($logs);
+		}
+		
+		Personal_annotg::LnBAMs($BAM, $subdir2);
+		Personal_annotg::LnHt2index($refseq, $subdir2);
+		
+		my $combined_RNAseq_list = "_combined_RNAseq_list.tsv";
+		Personal_annotg::Rm($combined_RNAseq_list);
+		Personal_annotg::Prep_combinedlist_RNAseq($hconfig->{RNAseq_fastq_list}{list}, $combined_RNAseq_list, $wpath);
+		($judge_bam, $BAM, $GTF) = Personal_annotg::CheckBAM($combined_RNAseq_list);
+		
+		if($judge_bam eq 'yet'){
+			my $cmd = "$hbinpath->{ht2_batch} $hbinpath->{container_sif} runall -r $refseq -g $tmp_rgff -s $combined_RNAseq_list -a 0016 --qc n -t $hconfig->{RNAseq_fastq_list}{cpu} -p $hconfig->{RNAseq_fastq_list}{nproc} --1 $wpath";
+			print "! preparing TPM count tables using [$tmp_rgff]...\n";
+			my $sh = "cmd_ht2batch.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! progress log = [tail -f $wpath/$wdir/$logf]\n";
+			if(system("bash $sh > ../$logf 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				print "! done.\n";
+			}
+		}
+		else{
+			print "! [$judge_bam] gtf files already present, skip analysis...\n";
+		}
+		
+		if(! -e $tpm_table){
+			my $cmd = "$hbinpath->{ht2_batch} $hbinpath->{container_sif} bind -r $refseq -g $tmp_rgff -s $combined_RNAseq_list -a 0016 --qc n -t $hconfig->{RNAseq_fastq_list}{cpu} -p $hconfig->{RNAseq_fastq_list}{nproc} --1 $wpath";
+			print "! combining TPM count tables...\n";
+			my $sh = "cmd_ht2bind.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! progress log = [tail -f $wpath/$wdir/$logf2]\n";
+			if(system("bash $sh > ../$logf2 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				print "! done.\n";
+			}
+		}
+		else{
+			print "! [$tpm_table] already present, skip analysis...\n";
+		}
+		chdir "../";
+	}
+
+	print "\n! checking files...\n";
+	$cnt_pre = 0;
+	if(-e $rgff1){
+		print " - found [$rgff1] (base)\n";
+		$cnt_pre++;
+	}
+	if(-e $rgff6){
+		print " - found [$rgff6] (add)\n";
+		$cnt_pre++;
+	}
+	if(-e $rtpmd){
+		print " - found [$rtpmd]\n";
+		$cnt_pre++;
+	}
+
+	if($cnt_pre == 3){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.7] Merge Gffs\n";
+		my $logm = "log_mergegff.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		my $logfix1 = "log_fixconflictingChrID.txt";
+		my $logfix2 = "log_fixconflictingPos.txt";
+		
+		Personal_annotg::MkDir($subdir7);
+		chdir $subdir7;
+		my $tmp_refseq = Personal_annotg::LnFile($refseq);
+		my $tmp_rgff1 = Personal_annotg::LnFile($rgff1);
+		my $tmp_rgff6 = Personal_annotg::LnFile($rgff6);
+		my $tmp_rtpmd = Personal_annotg::LnFile($rtpmd);
+		
+		my $tmpbin_gffread = Personal_annotg::Space2comma($hbinpath->{gffread});
+		my $tmpbin_makeblastdb = Personal_annotg::Space2comma($hbinpath->{makeblastdb});
+		my $tmpbin_blastn = Personal_annotg::Space2comma($hbinpath->{blastn});
+		my $tmpbin_blastp = Personal_annotg::Space2comma($hbinpath->{blastp});
+		my $tmpbin_interproscan = Personal_annotg::Space2comma($hbinpath->{interproscan});
+		my $tmp_rgff7 = Personal_annotg::Path2name($rgff7);
+		my $tmp_rgff7r1 = Personal_annotg::Path2name($rgff7r1);
+		my $tmp_rgff7r2 = Personal_annotg::Path2name($rgff7r2);
+		
+		if(! -e $tmp_rgff7){
+			my $cmd = "$hbinpath->{Gff3_merge2refs} $hbinpath->{container_sif} $hbinpath->{Iprscan_batch} $tmpbin_interproscan $hbinpath->{Blast_BDH} $tmpbin_makeblastdb $tmpbin_blastn $tmpbin_blastp $tmpbin_gffread $busco_odb12 $tmp_refseq $tmp_rgff1 $tmp_rgff6 $tmp_rtpmd 0.1 $cpu $tmp_rgff7";
+			print "! will add genes from [$tmp_rgff6] to [$tmp_rgff1] if evidence... (may take a while)\n";
+			my $sh = "cmd_merge2refs.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! progress log = [tail -f $wpath/$wdir/$logm]\n";
+			if(system("bash $sh > ../$logm 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				print "! done.\n";
+			}
+		}
+		else{
+			print "! [$rgff7] already present, skip merge...\n";
+		}
+		Personal_annotg::Read_mergelog("../$logm");
+		
+		if(! -e $tmp_rgff7r1){
+			my $cmd = "$hbinpath->{Gff3_fixconflictingChrID} $tmp_rgff7 y > $logfix1 2>&1";
+			print "! fix conflicting ChrID...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		else{
+			print "! [$rgff7r1] already present, skip...\n";
+		}
+		
+		if(! -e $tmp_rgff7r2){
+			my $cmd = "$hbinpath->{Gff3_fixconflictingPos} $tmp_rgff7r1 y > $logfix2 2>&1";
+			print "! fix conflicting Pos...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		else{
+			print "! [$rgff7r2] already present, skip...\n";
+		}
+		
+		if(-e $tmp_rgff7r2 && ! -e $logs){
+			my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgff7r2 pipe $logs > /dev/null 2>&1";
+			print "! summarizing [$tmp_rgff7r2]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		if(-e $logs){
+			Personal_annotg::Read_Gff3_create_summary($logs);
+		}
+		
+		my $rpref = Personal_annotg::File2prefix($tmp_rgff7r2);
+		my $exon_fasta = $rpref."_exon.fasta";
+		my $cds_fasta = $rpref."_cds.fasta";
+		my $protein_fasta = $rpref."_protein.fasta";
+		
+	#	Personal_annotg::Rm($exon_fasta);
+	#	Personal_annotg::Rm($cds_fasta);
+	#	Personal_annotg::Rm($protein_fasta);
+		
+		if(-e $tmp_rgff7r2 && ! -e $protein_fasta){
+			print "! converting gff to sequence...\n";
+			my $cmd = "$hbinpath->{gffread} $tmp_rgff7r2 -g $refseq -w $exon_fasta -x $cds_fasta -y $protein_fasta > /dev/null 2>&1";
+	#		print "! cmd=[$cmd]\n";
+			if(system("$cmd") != 0){
+				print "! failed, abort script due to error...\n";
+			}
+		}
+		
+		my $log_busco = "log_busco.txt";
+		my $judge_busco = "yet";
+		if(-e $log_busco){
+			$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+		}
+		if($judge_busco eq 'yet'){
+			my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $protein_fasta $cpu > $log_busco 2>&1";
+			print "! running busco...\n";
+			if(system($cmd_busco) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				if(-e $log_busco){
+					$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+				}
+			}
+		}
+		chdir "../";
+		
+		#---------------------------------------------------------------//
+		if($addsupplegene eq 'true'){
+			Personal_annotg::MkDir($subdir7spl);
+			chdir $subdir7spl;
+			
+			$tmp_refseq = Personal_annotg::LnFile($refseq);
+			my $logm2 = "log_mergegff_supple.txt";
+			my $logs2 = "summary_Gff_q-1files_supple.csv";
+			my $logfix3 = "log_supple_fixconflictingChrID.txt";
+			my $logfix4 = "log_supple_fixconflictingPos.txt";
+			my $tmp_rgff7s = Personal_annotg::Path2name($rgff7s);
+			my $tmp_rgff7r3 = Personal_annotg::Path2name($rgff7r3);
+			my $tmp_rgff7r4 = Personal_annotg::Path2name($rgff7r4);
+			my $tmp_rgff7r5 = Personal_annotg::Path2name($rgff7r5);
+			my $pseudo_rtpmd = "pseudo_TPM_spple.csv";
+			
+			Personal_annotg::Rm($tmp_rgff7r5);
+			
+			if(! -e $tmp_rgff7r5){
+				print "! again, search for supplemental genes...\n";
+				$protein_fasta =~ s/\.fasta//;
+				my $busco_fulltable = "$wpath/$wdir/$subdir7/busco5_".$protein_fasta."_protein/run_".$busco_odb12_prefix."/full_table.tsv";
+				my $rgffeach_path = "$wpath/$wdir/".$rgff7r2;
+				my $hbuscos = {};
+				$hbuscos = Personal_annotg::Read_buscotable($busco_fulltable, "merged", $hbuscos);
+				foreach my $each_buscoinfo (@{$BST}){
+					my @A = split(/\t/, $each_buscoinfo);
+					$hbuscos = Personal_annotg::Read_buscotable($A[1], $A[0], $hbuscos);
+				}
+				my $num_supple_gene = Personal_annotg::Find_addcand_gene($tmp_rgff7r2, "merged", $BST, $hbuscos, $tmp_rgff7s, $pseudo_rtpmd);
+				
+				if($num_supple_gene > 0){
+					my $merge_err2 = 0;
+					if(! -e $tmp_rgff7r2){
+						system("ln -s ../$subdir7/$tmp_rgff7r2 ./");
+					}
+					
+					if(! -e $tmp_rgff7r3){
+						my $cmd = "$hbinpath->{Gff3_merge2refs} $hbinpath->{container_sif} $hbinpath->{Iprscan_batch} $tmpbin_interproscan $hbinpath->{Blast_BDH} $tmpbin_makeblastdb $tmpbin_blastn $tmpbin_blastp $tmpbin_gffread $busco_odb12 $tmp_refseq $tmp_rgff7r2 $tmp_rgff7s $pseudo_rtpmd 0.1 $cpu $tmp_rgff7r3 addsupple";
+						print "! will add genes from [$tmp_rgff7s] to [$tmp_rgff7r2] if evidence... (may take a while)\n";
+						my $sh = "cmd_merge2refs_supple.sh";
+						Personal_annotg::SAVE($sh, $cmd, "null");
+						
+						print "! progress log = [tail -f $wpath/$wdir/$logm2]\n";
+						if(system("bash $sh > ../$logm2 2>&1") != 0){
+							print "! failed, skip merge...\n";
+							$merge_err2++;
+						}
+						else{
+							print "! done.\n";
+						}
+					}
+					else{
+						print "! [$rgff7r3] already present, skip merge...\n";
+					}
+					
+					if($merge_err2 == 0){
+						Personal_annotg::Read_mergelog("../$logm2");
+						
+						if(! -e $tmp_rgff7r4){
+							my $cmd = "$hbinpath->{Gff3_fixconflictingChrID} $tmp_rgff7r3 y > $logfix3 2>&1";
+							print "! fix conflicting ChrID...\n";
+							if(system($cmd) != 0){
+								print "! failed, abort script due to error...\n";
+								goto END;
+							}
+						}
+						else{
+							print "! [$rgff7r4] already present, skip...\n";
+						}
+						
+						if(! -e $tmp_rgff7r5){
+							my $cmd = "$hbinpath->{Gff3_fixconflictingPos} $tmp_rgff7r4 y > $logfix4 2>&1";
+							print "! fix conflicting Pos...\n";
+							if(system($cmd) != 0){
+								print "! failed, abort script due to error...\n";
+								goto END;
+							}
+						}
+						else{
+							print "! [$rgff7r5] already present, skip...\n";
+						}
+					}
+				}
+			}
+			else{
+				print "! [$rgff7r5] already presents, skip merge GFF (supplement)...\n";
+			}
+			
+			if(-e $tmp_rgff7r5){
+				if(! -e $logs2){
+					my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgff7r5 pipe $logs2 > /dev/null 2>&1";
+					print "! summarizing [$tmp_rgff7r2]...\n";
+					if(system($cmd) != 0){
+						print "! failed, abort script due to error...\n";
+						goto END;
+					}
+				}
+				if(-e $logs2){
+					Personal_annotg::Read_Gff3_create_summary($logs2);
+				}
+				
+				$rpref = Personal_annotg::File2prefix($tmp_rgff7r5);
+				$exon_fasta = $rpref."_exon.fasta";
+				$cds_fasta = $rpref."_cds.fasta";
+				$protein_fasta = $rpref."_protein.fasta";
+				
+			#	Personal_annotg::Rm($exon_fasta);
+			#	Personal_annotg::Rm($cds_fasta);
+			#	Personal_annotg::Rm($protein_fasta);
+				
+				if(-e $tmp_rgff7r5 && ! -e $protein_fasta){
+					print "! converting gff to sequence...\n";
+					my $cmd = "$hbinpath->{gffread} $tmp_rgff7r5 -g $refseq -w $exon_fasta -x $cds_fasta -y $protein_fasta > /dev/null 2>&1";
+			#		print "! cmd=[$cmd]\n";
+					if(system("$cmd") != 0){
+						print "! failed, abort script due to error...\n";
+					}
+				}
+				
+				$log_busco = "log_busco_supple.txt";
+				$judge_busco = "yet";
+				if(-e $log_busco){
+					$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+				}
+				if($judge_busco eq 'yet'){
+					my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $protein_fasta $cpu > $log_busco 2>&1";
+					print "! running busco...\n";
+					if(system($cmd_busco) != 0){
+						print "! failed, abort script due to error...\n";
+						goto END;
+					}
+					else{
+						if(-e $log_busco){
+							$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+						}
+					}
+				}
+				
+				$rgff7r2 = $rgff7r5;
+			}
+			
+			chdir "../";
+		}
+	}
+
+	if($hbinpath->{cmscan} && $hbinpath->{"tRNAscan-SE"}){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.8] small RNA scan with cmscan + tRNAscan-SE\n";
+		my $logr = "log_smallRNAscan.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		
+		Personal_annotg::MkDir($subdir8);
+		chdir $subdir8;
+		my $tmp_refseq = Personal_annotg::LnFile($refseq);
+		
+		my $tmpbin_cmscan = Personal_annotg::Space2comma($hbinpath->{cmscan});
+		my $tmpbin_tRNAscan = Personal_annotg::Space2comma($hbinpath->{"tRNAscan-SE"});
+		my $tmp_rgff8 = Personal_annotg::Path2name($rgff8);
+		
+		if(! -e $tmp_rgff8){
+			my $cmd = "$hbinpath->{RNAscan2gff_plant} $tmpbin_cmscan $tmpbin_tRNAscan $tmp_refseq $tmp_rgff8 $cpu $rfamdb";
+			print "! cmd=[$cmd]\n";
+			my $sh = "cmd_RNAscan.sh";
+			Personal_annotg::SAVE($sh, $cmd, "null");
+			
+			print "! progress log = [tail -f $wpath/$wdir/$logr]\n";
+			if(system("bash $sh > ../$logr 2>&1") != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				print "! done.\n";
+			}
+		}
+		else{
+			print "! [$rgff8] already present, skip merge...\n";
+		}
+		chdir "../";
+	}
+
+	print "\n! checking files...\n";
+	$cnt_pre = 0;
+	if(-e $rgff7r2){
+		print " - found [$rgff7r2] (protein-coding)\n";
+		$cnt_pre++;
+	}
+	if(-e $rgff_nc){
+		print " - found [$rgff_nc] (non-coding)\n";
+		$cnt_pre++;
+	}
+	if(-e $rgff8){
+		print " - found [$rgff8] (smallRNA)\n";
+		$cnt_pre++;
+	}
+
+	my $judge_final = "yet";
+	if($cnt_pre == 3){
+		print "\n#----------------------------------------------------------------\n";
+		print "! [step.9] joining annotations to obtain final Gff\n";
+		my $logr = "log_finaljoin.txt";
+		my $logs = "summary_Gff_q-1files.csv";
+		
+		Personal_annotg::Rm($subdir9);
+		Personal_annotg::Rm($gff_final);
+		Personal_annotg::MkDir($subdir9);
+		chdir $subdir9;
+		
+		my $cmd = "$hbinpath->{Gff3_join_Gene_NC_snRNA} -1 ../$rgff7r2 -2 ../$rgff_nc -3 ../$rgff8 -p $gid_prefix -d $gid_digit -o ../$gff_final -a $anno_ver";
+		print "! cmd=[$cmd]\n";
+		my $sh = "cmd_joinfinal.sh";
+		Personal_annotg::SAVE($sh, $cmd, "null");
+		
+		print "! progress log = [tail -f $wpath/$wdir/$logr]\n";
+		if(system("bash $sh > $logr 2>&1") != 0){
+			print "! failed, abort script due to error...\n";
+			goto END;
+		}
+		
+		my @GB0 = glob("*.gff*");
+		if(@GB0){
+			system("rm *.gff* > /dev/null 2>&1");
+		}
+		chdir "../";
+		
+		my $tmp_rgff = Personal_annotg::Path2name($gff_final);
+		my $rpref = Personal_annotg::File2prefix($tmp_rgff);
+		my $exon_fasta = $rpref."_exon.fasta";
+		my $cds_fasta = $rpref."_cds.fasta";
+		my $protein_fasta = $rpref."_protein.fasta";
+		my $busco_dir = "busco5_".$rpref."_protein_protein";
+		
+		Personal_annotg::Rm($exon_fasta);
+		Personal_annotg::Rm($cds_fasta);
+		Personal_annotg::Rm($protein_fasta);
+		Personal_annotg::Rm($busco_dir);
+		
+		if(-e $tmp_rgff){
+			print "! converting gff to sequence...\n";
+			my $cmd = "$hbinpath->{gffread} $tmp_rgff -g $refseq -w $exon_fasta -x $cds_fasta -y $protein_fasta > /dev/null 2>&1";
+	#		print "! cmd=[$cmd]\n";
+			if(system("$cmd") != 0){
+				print "! failed, abort script due to error...\n";
+			}
+			else{
+				Personal_annotg::Fix_proteinseq($protein_fasta);
+			}
+		}
+		
+		if(-e $tmp_rgff){
+			my $cmd = "$hbinpath->{Gff3_create_summary} $tmp_rgff pipe > /dev/null 2>&1";
+			print "! summarizing [$tmp_rgff]...\n";
+			if(system($cmd) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+		}
+		if(-e $logs){
+			Personal_annotg::Read_Gff3_create_summary($logs);
+		}
+		
+		my $log_busco = "log_busco_finalGFF.txt";
+		my $judge_busco = "yet";
+	#	if(-e $log_busco){
+	#		$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+	#	}
+		if($judge_busco eq 'yet'){
+			my $cmd_busco = "$hbinpath->{run_busco5} $hbinpath->{container_sif} $busco_odb12 $protein_fasta $cpu > $log_busco 2>&1";
+			print "! running busco...\n";
+			if(system($cmd_busco) != 0){
+				print "! failed, abort script due to error...\n";
+				goto END;
+			}
+			else{
+				if(-e $log_busco){
+					$judge_busco = Personal_annotg::Read_busco_log($log_busco);
+					$judge_final = $judge_busco;
+				}
+			}
+		}
+	}
+
+	if($rmbam && $judge_final ne 'yet'){
+		print "\n! delete all intermediate BAMs...\n";
+		system("rm -R */*/*.bam > /dev/null 2>&1");
+		system("rm -R */*.bam > /dev/null 2>&1");
+		system("rm -R */*/*.bai > /dev/null 2>&1");
+		system("rm -R */*.bai > /dev/null 2>&1");
+		print "! done.\n";
+	}
+}
+
+END:{
+	print "\nEnd of script. Bye.\n\n";
+}
+
+
+######################################################################
+#---------------------------------------------------------------------
+sub Help{
+my $mode = shift;
+my $option = shift;
+
+my $usage = "";
+if($mode eq '1'){
+	$usage =<<"EOS";
+! usage : CGWannot-pipe ['check' or 'run' or 'prepcmd' or 'fqlist'] [container.sif]
+EOS
+}
+elsif($mode eq '2'){
+	$usage =<<"EOS";
+! usage : CGWannot-pipe $option -g [fasta] -c [config (.tsv)] -e [expected num_gene] -t [cpu] -o [output directory] -p [geneID prefix] -r [final GFF name] -i [STR for col.2 of GFF] -x [embryophyta_odb12] -y [embryophyta_odb9] -z [RfamDB]
+
+  --genome or -g             : assembly fasta (required)
+  --config or -c             : config TSV file containing informatino of RNAseq and hint sequence datasets
+  --output_dir or -d         : output directory
+  --result_gff or -r         : result GFF file name
+  --prefix_geneID or -p      : Gene ID prefix
+  --digit_geneID or -d       : Gene ID numbering digit
+  --annotation_version or -a : version prefix attached to Gene ID string
+  --institute or -i          : Description in column.2 of GFF
+  --x or -x                  : path of busco lineage embryophyta12 (required)
+  --y or -y                  : path of busco lineage embryophyta9 (required)
+  --z or -z                  : path of RfamDB (required)
+  --wo_braker or -w          : not use braker but use augustus + RNAseq hints
+EOS
+}
+elsif($mode eq '3'){
+	$usage =<<"EOS";
+! usage : CGWannot-pipe $option [list of query (.tsv)]
+EOS
+}
+
+print "$usage";
+
+}
+
+

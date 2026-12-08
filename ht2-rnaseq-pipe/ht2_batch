@@ -1,0 +1,2077 @@
+#!/usr/bin/perl -w
+use strict;
+use warnings;
+use threads;
+use Cwd;
+use FindBin;
+use Getopt::Long;
+use File::HomeDir;
+use Sys::Hostname;
+
+my $host = hostname();
+if($host =~ /gsc0/ || $host eq 'gsc10'){
+	$host = "shiho_gsc";
+}
+
+my $wpath = getcwd();
+my $user = getpwuid($>);
+
+my $version = "#------------------------------------------------------------\n";
+$version .= "  ht2-reseq-pipeline ver1.11\n";
+$version .= "  last update  : [2025\/6\/22]\n";
+$version .= "  contact      : [yano.ryoichi\@affrc.go.jp]\n";
+$version .= "  running on   : [$host]\n";
+$version .= "  working path : [$wpath]\n";
+$version .= "  user ID      : [$user]\n";
+$version .= "#------------------------------------------------------------\n";
+
+my $script_path = $FindBin::Bin;
+my $status;
+my $HOME = File::HomeDir->my_home;
+
+my $file_permission = Check_script_permission($script_path, $HOME, $user);
+if($file_permission > 0){
+	print "! abort script due to the file permission misconfiguration...\n";
+	$status = "missing";
+	goto END;
+}
+
+if(! $ARGV[0] || ! -e $ARGV[0] || $ARGV[0] !~ /\.sif/){
+	print "! missing sif...\n";
+	goto END;
+}
+elsif(! $ARGV[1]){
+	print "! missing option...\n";
+	Help(1, "null");
+	$status = "missing";
+	goto END;
+}
+elsif($ARGV[1] ne 'check' && $ARGV[1] ne 'runall' && $ARGV[1] ne 'align' && $ARGV[1] ne 'bind' && $ARGV[1] ne 'qconly' && $ARGV[1] ne 'acheck' && $ARGV[1] ne 'sweep'){
+	print "! unknown option : [$ARGV[1]]\n";
+	Help(1, "null");
+	$status = "missing";
+	goto END;
+}
+elsif($ARGV[1] eq 'runall' || $ARGV[1] eq 'bind'){
+	my ($refseq, $gff, $sample_tsv, $align_condition, $qc, $cpu, $clusterpc, $stop_after_align, $stop_after_bam, $join_job, $xp_wrapper, $help, $outdir, $platform, $nprocess, $wpath_ori);
+	GetOptions('--refseq=s' => \$refseq, '--gff=s' => \$gff, '--sample_info=s' => \$sample_tsv, '--acondition=s' => \$align_condition, '--qc=s' => \$qc, '--thread=i' => \$cpu, '--cluster' => \$clusterpc, '--9' => \$join_job, '--xp' => \$xp_wrapper, '--help' => \$help, '--outdir=s' => \$outdir, '--1=s' => \$wpath_ori, '--partition=s' => \$nprocess);
+	
+	$join_job = 0;
+#	$join_job = Set01($join_job);
+	$xp_wrapper = Set01($xp_wrapper);
+	
+	if($xp_wrapper == 0){
+		print "\n$version";
+	}
+	
+	my $xp_wrapper_ori = $xp_wrapper;
+	if($ARGV[1] eq 'check' && $xp_wrapper == 1){
+		$xp_wrapper = 0;
+	}
+	
+	my $missing_file = 0;
+	if($ARGV[1] ne 'qconly'){
+		if(! $refseq || ! -e $refseq){
+			print "\n! missing --refseq\n";
+			$missing_file++;
+		}
+		if(! $gff){
+			print "\n! missing --gff\n";
+			$missing_file++;
+		}
+		else{
+			if($gff eq 'null'){
+				print "\n! --gff null : will stop after variant call.\n";
+			}
+			elsif(! -e $gff){
+				print "\n! missing --gff\n";
+				$missing_file++;
+			}
+		}
+	}
+	else{
+		if($join_job == 1){
+			$join_job = 0;
+		}
+	}
+	
+	if(! $sample_tsv || ! -e $sample_tsv){
+		print "\n! missing --sample_info\n";
+		$missing_file++;
+	}
+	
+	if($ARGV[1] ne 'bind'){
+		if(! $qc){
+			print "\n! missing --qc (must be 'y', 'n', or specify confition '33415' or '33420')\n";
+			$missing_file++;
+		}
+		elsif($qc ne 'y' && $qc ne 'n' && $qc ne '33415' && $qc ne '33420'){
+			print "\n! missing --qc (must be 'y', 'n', or specify confition '33415' or '33420')\n";
+			$missing_file++;
+		}
+		elsif($qc eq 'n' && $ARGV[1] eq 'qconly'){
+			print "\n! --qc must be 'y' or specify confition '33415' or '33420'\n";
+			$missing_file++;
+		}
+		if($qc){
+			if($qc eq 'y' || $qc eq '33415' || $qc eq '33420'){
+				if(! defined $platform){
+					$platform = "illumina";
+				}
+				elsif($platform !~ /illumina/i && $platform !~ /bgi/i && $platform ne 'i' && $platform ne 'b'){
+					$platform = "illumina";
+				}
+				elsif($platform =~ /illumina/i || $platform eq 'i'){
+					$platform = "illumina";
+				}
+				elsif($platform =~ /bgi/i || $platform eq 'b'){
+					$platform = "bgi";
+				}
+			}
+			else{
+				$platform = "illumina";
+			}
+		}
+		else{
+			$platform = "illumina";
+		}
+	}
+	
+	if($ARGV[1] ne 'qconly' && $ARGV[1] ne 'bind'){
+		if(! $align_condition){
+			print "\n! missing --acondition (must be '0012', '0016', '0024' or 'n')\n";
+			$missing_file++;
+		}
+		elsif($align_condition ne 'n' && $align_condition ne '0012' && $align_condition ne '0016' && $align_condition ne '0024'){
+			print "\n! missing --acondition (must be '0012', '0016', '0024' or 'n')\n";
+			$missing_file++;
+		}
+	}
+	
+	if($ARGV[1] ne 'bind'){
+		if(! $cpu || $cpu =~ /\D/){
+			$cpu = 8;
+		}
+		elsif($cpu < 4){
+			$cpu = 4;
+		}
+		elsif($cpu > 64){
+			$cpu = 64;
+		}
+		if($clusterpc){
+			$host = 'cluster1';
+		}
+		if($host eq 'cluster1' && $cpu > 8){
+			$cpu = 8;
+		}
+	}
+	else{
+		$cpu = 1;
+	}
+	
+	if($outdir){
+		$outdir =~ s/\.\///;
+		if($outdir =~ /\//){
+			print "\n! --outdir cannot specify multiple directory layers : [$outdir]\n";
+			print "   good example : [testdir] or [./testdir]\n";
+			print "   bad example  : [./path/testdir] or [/path/testdir]\n";
+			goto END;
+		}
+	}
+	
+	my $setting = "";
+	if($missing_file > 0){
+		Help(2, $ARGV[1]);
+		goto END;
+	}
+	else{
+		if($ARGV[1] ne 'qconly'){
+			$refseq = Fpath($wpath, $refseq);
+			$gff = Fpath($wpath, $gff);
+			
+			$setting .= " working directory        = [$wpath]\n";
+			$setting .= " reference fasta          = [$refseq]\n";
+			$setting .= " reference gff            = [$gff]\n";
+			$setting .= " sample information tsv   = [$sample_tsv]\n";
+			$setting .= " CPU thread               = [$cpu]\n";
+		}
+		else{
+			$setting .= " working directory        = [$wpath]\n";
+			$setting .= " sample information tsv   = [$sample_tsv]\n";
+		}
+	}
+	
+	my $qc_slw = "3-3-4:15";
+	if($qc eq 'y'){
+		$setting .= " QC conditions            = [$qc_slw]\n";
+	}
+	elsif($qc eq '33415'){
+		$qc_slw = "3-3-4:15";
+		$setting .= " QC conditions            = [$qc_slw]\n";
+	}
+	elsif($qc eq '33420'){
+		$qc_slw = "3-3-4:20";
+		$setting .= " QC conditions            = [$qc_slw]\n";
+	}
+	else{
+		$setting .= " QC conditions            = [skip qc]\n";
+	}
+	if($qc eq 'y' || $qc eq '33415' || $qc eq '33420'){
+		$setting .= " sequencing platform      = [$platform]\n";
+	}
+	
+	$outdir = RmChars($outdir);
+	if($outdir){
+		$setting .= " output directory         = [$outdir]\n";
+	}
+	
+	if($stop_after_align){
+		$setting .= "\n--1 is invoked\n";
+		$setting .= " >> will stop after read alignment\n";
+	}
+	elsif($stop_after_bam){
+		$setting .= "\n--2 is invoked\n";
+		$setting .= " >> will stop after bam output and rmdup\n";
+	}
+	if($join_job){
+		$setting .= "\n--9 is invoked\n";
+		$setting .= " >> run script in a single job\n";
+	}
+	
+	if($xp_wrapper == 0){
+		print "\n! directory and specified files...\n";
+		print $setting;
+		print "\n";
+	}
+	
+	my $hbin = {};
+	$hbin->{srfilter}[0] = "srfilter.pl";
+	$hbin->{Bt2sub_classifySAM}[0] = "Bt2sub_classifySAM.pl";
+	$hbin->{Bt2sub_mvlog}[0] = "Bt2sub_mvlog.pl";
+	$hbin->{SAM2BAM_custom}[0] = "SAM2BAM_custom.pl";
+	$hbin->{LogStamp}[0] = "LogStamp.pl";
+	$hbin->{bind_stringtie}[0] = "bind_stringtie.pl";
+	
+	my $hbinpath = Search_app2($hbin, $script_path, $HOME, $xp_wrapper, $user);
+	$hbinpath->{container_sif} = $ARGV[0];
+	
+	if($hbinpath->{err}){
+		print "! abort script due to missing program(s) or version inconsistency...\n";
+		goto END;
+	}
+	else{
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "hisat2", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "hisat2_extract_splice_sites.py", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "stringtie", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "gffread", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "samtools", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "bcftools", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "bgzip", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "tabix", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "picard.jar", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "BuildBamIndex.jar", $wpath, $host, $HOME, $user);
+		$hbinpath = Search_singularity_app($hbinpath, $hbinpath->{container_sif}, "trimmomatic-0.38.jar", $wpath, $host, $HOME, $user);
+		
+		if($hbinpath->{err}){
+			print "! abort script due to missing program(s) or version inconsistency...\n";
+			goto END;
+		}
+		
+		print "\n! All programs found (looks good)\n";
+	}
+	
+	print "\n";
+	my $check_fail = "check_fail.txt";
+	Rm($check_fail);
+	my $hfastq = Check_fastq($sample_tsv, $host, $xp_wrapper, $wpath_ori);
+	if($hfastq->{status} && $hfastq->{status} eq 'fail'){
+		print "\n! missing fastq or errors in [$sample_tsv]..., please check files\n";
+		SAVE($check_fail, "missing fastq", "n");
+		goto END;
+	}
+	
+	my $hindex = {};
+	if($ARGV[1] ne 'qconly' && $ARGV[1] ne 'bind'){
+		$hindex = Check_ht2index($refseq, $gff, $xp_wrapper);
+		if($hindex->{status} eq 'false'){
+			SAVE($check_fail, "missing refseq", "n");
+			goto END;
+		}
+		if($hindex->{status} =~ /no_index/ || $hindex->{status} =~ /no_fai/ || $hindex->{status} =~ /no_splicesites/){
+			my $cmd0 = "cd $wpath\n";
+			if($hindex->{status} =~ /no_index/){
+				$cmd0 .= "$hbinpath->{ht2build} $refseq $hindex->{prefix}\n";
+			}
+			if($hindex->{status} =~ /no_fai/){
+				if($hbinpath->{samtools} =~ /singularity/){
+					my $tmpapppath = $hbinpath->{samtools};
+					$tmpapppath =~ s/,/ /g;
+					$cmd0 .= "$tmpapppath faidx $refseq\n";
+				}
+				else{
+					$cmd0 .= "$hbinpath->{samtools} faidx $refseq\n";
+				}
+			}
+			if($hindex->{status} =~ /no_splicesites/){
+				if($hbinpath->{gffread} =~ /singularity/){
+					my $tmpapppath = $hbinpath->{gffread};
+					$tmpapppath =~ s/,/ /g;
+					$cmd0 .= "$tmpapppath -E -O -T $gff -o $hindex->{gtf} > /dev/null 2>&1\n";
+				}
+				else{
+					$cmd0 .= "$hbinpath->{gffread} -E -O -T $gff -o $hindex->{gtf} > /dev/null 2>&1\n";
+				}
+				$cmd0 .= "$hbinpath->{\"hisat2_extract_splice_sites.py\"} $hindex->{gtf} > $hindex->{splicesites}\n";
+			}
+			$cmd0 .= "perl $hbinpath->{Bt2sub_mvlog} idx $wpath $HOME cmd_index log\n";
+	#		print "\n! index cmds:\n";
+	#		print "-------------------------------------------------------------------------\n";
+	#		print "$cmd0";
+	#		print "-------------------------------------------------------------------------\n";
+			SAVE("cmd_index.sh", $cmd0, "n");
+			SAVE($check_fail, "missing index", "n");
+			
+			print "! index files are absent, run index command...\n";
+			if(system("bash cmd_index.sh > log_index.txt 2>&1") != 0){
+				print "! failed.\n";
+				die;
+			}
+			else{
+				print "! done.\n";
+			}
+		}
+	}
+	else{
+		$hindex->{prefix} = "qc";
+		$hindex->{prefix0} = "qc";
+	}
+	if($ARGV[1] eq 'check'){
+		if($xp_wrapper_ori == 1 || $xp_wrapper == 1){
+			goto END;
+		}
+	}
+	
+#	if($outdir){
+#		unless(-e $outdir){
+#			system("mkdir $outdir");
+#		}
+#		chdir $outdir;
+#		
+#		if($xp_wrapper == 0){
+#			print "\n";
+#		}
+#		print "! change directory to [$outdir]\n";
+#	}
+	
+	if($xp_wrapper == 0){
+		print "\n";
+	}
+	
+	if($ARGV[1] eq 'check' || $ARGV[1] eq 'runall' || $ARGV[1] eq 'align' || $ARGV[1] eq 'qconly' || $ARGV[1] eq 'sweep'){
+		if($ARGV[1] ne 'sweep'){
+			print "! Preparing shell scripts...\n";
+		}
+		
+		my $hfqdata = $hfastq->{data};
+		my @I = keys(%{$hfqdata});
+		@I = sort {$a <=> $b} @I;
+		my @IDs;
+		my $num_sample = @I;
+		my $cmd_str = "";
+	#	if($join_job){
+	#		$cmd_str = "_cmd_ht2batch_".$num_sample."-samples_".$hindex->{prefix0}."_".$host."_".$user;
+	#		Rm("$cmd_str.sh");
+	#	}
+		foreach my $i (@I){
+	#		if($join_job == 0){
+				$cmd_str = "_cmd_ht2batch_".$hfqdata->{$i}{ID}."_".$hindex->{prefix0}."_".$host."_".$user;
+	#		}
+			push(@IDs, $hfqdata->{$i}{ID});
+			PrepCMD($ARGV[1], $cmd_str, $script_path, $wpath, $hbinpath, $refseq, $gff, $qc, $qc_slw, $hindex->{prefix}, $hindex->{prefix0}, $hfqdata->{$i}, $cpu, $host, $HOME, $stop_after_align, $stop_after_bam, $join_job, $outdir, $platform, $align_condition, $hindex->{splicesites});
+		}
+		
+		if($ARGV[1] eq 'check'){
+			print "\n! Please check script file.\n";
+			goto END;
+		}
+		elsif($ARGV[1] eq 'runall' || $ARGV[1] eq 'align' || $ARGV[1] eq 'qconly'){
+	#		if($xp_wrapper == 0){
+	#			print "\nPress ENTER to run job: ";
+	#			my $strun = <STDIN>;
+	#		}
+			my $tmpdir = "log";
+			unless(-e $tmpdir){
+				system("mkdir $tmpdir");
+			}
+			
+			print "\n! running ht2_batch in [$nprocess] parallel processes...\n";
+			my $d = int($num_sample / $nprocess) + 1;
+			if($num_sample % $nprocess == 0){
+				$d = int($num_sample / $nprocess);
+			}
+			print " -> each with [$d] samples\n";
+			
+			my $thrs = [];
+			for(my $t = 0; $t < $nprocess; $t++){
+				my $p0 = $d * $t;
+				my $p1 = $d * ($t + 1);
+				
+				my $cmds = "";
+				my $neach = 0;
+				for(my $u = $p0; $u < $p1; $u++){
+					if($I[$u]){
+						my $i = $I[$u];
+						$cmds .= "bash _cmd_ht2batch_".$hfqdata->{$i}{ID}."_".$hindex->{prefix0}."_".$host."_".$user.".sh\n";
+						$neach++;
+					}
+				}
+				if($cmds){
+					my $sh = "_ht2batch_".$t.".sh";
+					my $logf = "./log/log_ht2batch_".$t.".txt";
+					SAVE($sh, $cmds, "n");
+					my $thr = threads->new(\&Batchrun, $sh, $logf, $t, $neach);
+					push(@{$thrs}, $thr);
+				}
+			}
+			if(@{$thrs}){
+				foreach my $thr (@{$thrs}){
+					$thr->join();
+				}
+			}
+			
+			LogSetting($setting, \@IDs, $num_sample, $stop_after_align, $join_job, $cpu, $host);
+		}
+	}
+	elsif($ARGV[1] eq 'bind'){
+		my $hfqdata = $hfastq->{data};
+		my @I = keys(%{$hfqdata});
+		@I = sort {$a <=> $b} @I;
+		my @IDs;
+		my $num_sample = @I;
+		foreach my $i (@I){
+			push(@IDs, $hfqdata->{$i}{ID});
+		}
+		
+		my $cmd_str = "_cmd_ht2bind_".$num_sample."-samples_".$hindex->{prefix0}."_".$host;
+		my $cmd_sh = $cmd_str.".sh";
+		my $cmd = "cd $wpath\n";
+		$cmd .= "$hbinpath->{bind_stringtie} ".join(",", @IDs)." $gff $sample_tsv log $cmd_str";
+		SAVE($cmd_sh, $cmd);
+		print "! cmd=[$cmd]\n";
+		if(system($cmd) != 0){
+			print "! failed.\n";
+		}
+		else{
+			print "! done.\n";
+		}
+	}
+}
+
+END:{
+	print "\n";
+}
+
+
+######################################################################
+#---------------------------------------------------------------------
+sub Help{
+my $n = shift;
+my $option = shift;
+
+my $help_command;
+if($n eq '1'){
+	$help_command =<<"EOS";
+
+Usage: 
+  /path/to/ht2_batch.pl ['check' or 'runall' or 'align' or 'bind' or 'acheck' or 'sweep']
+
+check   : check files in config.tsv (e.g. fasta, gff, fastq)
+align   : align RNA-seq read
+runall  : align RNA-seq read + stringtie
+bind    : bind multiple stringtie data to create TPM/FPKM matrix
+qconly  : read QC only
+acheck  : check apps
+sweep   : search and move files of interrupted processes
+EOS
+}
+elsif($n eq '2' && $option ne 'qconly'){
+	$help_command =<<"EOS";
+
+Usage: 
+  /path/to/ht2_batch.pl $option -r [refseq fasta] -g [refseq gff3] -s [sample information tsv] -t [cpu] -a [0012, 0016, 0024 or n] --qc [y, 33415, 33420 or n]
+
+--reference or -r   : reference fasta
+--gff or -g         : reference gff (skip SnpEff if '-g null')
+--sample_info or -s : sample information (ID & fastq PATH) in tsv format
+--acondition or -a  : alignment condition
+                        0012 = [L,0,-0.12 --mp 2,2 --np 1 --rdg 1,1 --rfg 1,1]
+                        0016 = [L,0,-0.16 --mp 2,2 --np 1 --rdg 1,1 --rfg 1,1]
+                        0024 = [L,0,-0.24 --mp 2,2 --np 1 --rdg 1,1 --rfg 1,1]
+--qc or -q          : perform read QC with trimmomatic (y, 33415, 33420 or n)
+--cluster           : run pipeline on cluster (optional)
+--thread or -t      : CPU thread number (default 8)
+--outdir or -o      : output directory (optional)
+--1                 : stop after read alignment (only output SAM files)
+--2                 : stop after bam output and rmdup
+--9                 : concatenate scripts of all samples then run it as a single job
+--help or -h        : display usage
+
+EOS
+}
+elsif($n eq '2' && $option eq 'qconly'){
+	$help_command =<<"EOS";
+
+Usage: 
+  /path/to/ht2_batch.pl $option -s [sample information tsv] -t [cpu] --qc [y, 33415, 33420 or n]
+
+--sample_info or -s : sample information (ID & fastq PATH) in tsv format
+--qc or -q          : perform read QC with trimmomatic (y, 33415, 33420 or n)
+--outdir or -o      : output directory (optional)
+--help or -h        : display usage
+
+EOS
+}
+
+print $help_command;
+
+}
+
+
+#-------------------------------------------------------------------------------
+sub Batchrun{
+my ($sh, $logf, $i, $neach) = @_;
+
+print " thread [$i] : [$neach] samples...\n";
+if(system("bash $sh > $logf 2>&1") != 0){
+	print "! thread [$i] : failed.\n";
+	die;
+}
+else{
+	print "! thread [$i] : completed.\n";
+	system("rm $sh");
+	system("rm $logf");
+}
+
+
+}
+
+
+#-------------------------------------------------------------------------------------------
+sub LogSetting{
+my $setting = shift;
+my $IDs = shift;
+my $num_sample = shift;
+my $stop_after_align = shift;
+my $join_job = shift;
+my $cpu = shift;
+my $host = shift;
+
+if($num_sample){
+	my($sec, $min, $hour, $day, $month, $year) = localtime;
+	$month = $month +1;
+	$year = $year + 1900;
+	my $datetime = sprintf("[%04s/%02s/%02s] %02s:%02s:%02s", $year, $month, $day, $hour, $min, $sec);
+	my $dtstr = sprintf("%04s%02s%02s-%02s%02s%02s", $year, $month, $day, $hour, $min, $sec);
+	
+	my $str = "\n-------------------------------------------------------------------------------------------\n";
+	$str .= "$datetime | num_sample=[$num_sample] host=[$host] cpu=[$cpu]\n\n";
+	$str .= $setting."\n";
+	$str .= "--sample ID--\n";
+	foreach my $q (@{$IDs}){
+		$str .= " $q\n";
+	}
+	$str .= "\n-------------------------------------------------------------------------------------------\n";
+	
+	my $file = "setting_".$dtstr.".txt";
+	open(my $rfh, ">>", $file);
+	print $rfh $str;
+	close $rfh;
+	
+	if(-e $file){
+		system("chmod 660 $file");
+	}
+}
+
+}
+
+
+#---------------------------------------------------------------------
+sub PrepCMD{
+my ($mode, $cmd_str, $script_path, $wpath, $hbinpath, $refseq, $gff, $qc, $qc_slw, $refprefix, $refprefix0, $hfq, $cpu, $host, $HOME, $stop_after_align, $stop_after_bam, $join_job, $outdir, $platform, $align_condition, $splicesites_full) = @_;
+
+my $cpu_tmp1 = $cpu;
+#my $cpu_tmp1 = 1;			# samtools sometimes fails in case of data processing using multi threads (especially large genome and fastq)
+my $cpu_tmp2 = $cpu;
+my $xmxmem = 8;
+my $xmxmem_vc = 8;
+if($host eq 'shiho_gsc'){
+	$cpu_tmp1 = 8;
+	$cpu_tmp2 = 8;
+	$xmxmem = 4;
+	$xmxmem_vc = 2;
+}
+else{
+	if($cpu_tmp1 > 16){
+		$cpu_tmp1 = 16;
+	}
+	if($cpu_tmp2 > 24){
+		$cpu_tmp2 = 24;
+	}
+}
+
+my $sh = $cmd_str.".sh";
+my $sho = $cmd_str.".sh.o*";
+my $she = $cmd_str.".sh.e*";
+my $sample = $hfq->{ID};
+my $sam = "$sample.sam";
+my $bam = "$sample.bam";
+my $bai = "$sample.bai";
+my $native_bam = "$sample.native.bam";
+my $log_file = $sample."_log.txt";
+
+my $dirsw = "_not_completed_tmp";
+if($mode eq 'sweep'){
+	if(! -e $bam || ! -e $bai){
+		print "! [$sample] : analysis interruppted due to unknown reason...\n";
+		if(! -e $dirsw){
+			system("mkdir $dirsw");
+		}
+		if(-e $sh){
+			my $tmpsh = $sh."*";
+			system("mv $tmpsh $dirsw");
+		}
+		if(-e $sam){
+			system("mv $sam $dirsw");
+		}
+		if(-e $bam){
+			system("mv $bam $dirsw");
+		}
+		if(-e $bai){
+			system("mv $bai $dirsw");
+		}
+		if(-e $native_bam){
+			system("mv $native_bam $dirsw");
+		}
+		if(-e $log_file){
+			system("mv $log_file $dirsw");
+		}
+	}
+	return;
+}
+
+if($outdir){
+	unless(-e "./$outdir/log"){
+		system("mkdir ./$outdir/log");
+		system("chmod 770 -R ./$outdir/log");
+	}
+}
+else{
+	unless(-e "log"){
+		system("mkdir log");
+		system("chmod 770 -R log");
+	}
+}
+
+if($outdir){
+	$wpath .= "/".$outdir;
+}
+my $dir_qc = "$wpath/qc_read_".$qc_slw;
+$dir_qc =~ s/\://g;
+
+my $ht2option_str = "--very-sensitive";
+if($align_condition eq '0012'){
+	$ht2option_str = "--score-min L,0,-0.12 --mp 2,2 --np 1 --rdg 1,1 --rfg 1,1";
+}
+elsif($align_condition eq '0016'){
+	$ht2option_str = "--score-min L,0,-0.16 --mp 2,2 --np 1 --rdg 1,1 --rfg 1,1";
+}
+elsif($align_condition eq '0024'){
+	$ht2option_str = "--score-min L,0,-0.24 --mp 2,2 --np 1 --rdg 1,1 --rfg 1,1";
+}
+if($splicesites_full && $splicesites_full ne 'null' && -e $splicesites_full){
+	$ht2option_str .= " --known-splicesite-infile $splicesites_full";
+}
+
+my $cmd = "";
+
+if($host eq 'shiho_gsc'){
+	$cmd .=<<"EOS";
+#!/bin/bash
+#\$ -S /bin/bash
+#\$ -jc hostos_c16
+#\$ -cwd
+#export PATH=\$PATH:\$HOME/miniconda3/bin
+EOS
+}
+
+$cmd .=<<"EOS";
+cd $wpath
+if [ ! -e log_status.$host.txt ]; then
+	touch log_status.$host.txt
+	chmod 660 log_status.$host.txt
+fi
+#if [ -e $log_file ]; then
+#	echo '! [$sample] | log file [$log_file] already exists, skip...' >> log_status.$host.txt
+#	exit
+#fi
+EOS
+
+$cmd .=<<"EOS";
+echo '------START------'  > $log_file
+date >> $log_file
+echo 'host=[$host]' >> $log_file
+echo '! [$sample]' >> $log_file
+EOS
+
+if($qc ne 'n'){
+	$cmd .=<<"EOS";
+$hbinpath->{srfilter} $hbinpath->{trimmomatic} $hfq->{status} $hfq->{R1} $hfq->{R2} $qc_slw 1 $xmxmem $dir_qc $platform >> $log_file 2>&1
+echo '! QC finished.' >> $log_file
+EOS
+	
+	if($mode eq 'qconly'){
+		$cmd .=<<"EOS";
+perl $hbinpath->{LogStamp} log_status.$host.txt read_QC $sample pass
+perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+EOS
+	}
+	elsif($mode ne 'qconly'){
+		my @R1 = split(/,/, $hfq->{R1});
+		my @R1_rev;
+		foreach my $fq (@R1){
+			my @D = split(/\//, $fq);
+			my $nD = @D;
+			$fq = $D[$nD - 1];
+			if($fq =~ /\.fastq\.gz/){
+				$fq =~ s/\.fastq\.gz/_trimmo\.fastq\.gz/;
+			}
+			elsif($fq =~ /\.fq\.gz/){
+				$fq =~ s/\.fq\.gz/_trimmo\.fq\.gz/;
+			}
+			elsif($fq =~ /\.fastq/){
+				$fq =~ s/\.fastq/_trimmo\.fastq\.gz/;
+			}
+			elsif($fq =~ /\.fq/){
+				$fq =~ s/\.fq/_trimmo\.fq\.gz/;
+			}
+			$fq = $dir_qc."/".$fq;
+			push(@R1_rev, $fq);
+		}
+		my $R1str_rev = join(",", @R1_rev);
+		
+		if($hfq->{status} eq 'PE'){
+			my @R2 = split(/,/, $hfq->{R2});
+			my @R2_rev;
+			foreach my $fq (@R2){
+				my @D = split(/\//, $fq);
+				my $nD = @D;
+				$fq = $D[$nD - 1];
+				if($fq =~ /\.fastq\.gz/){
+					$fq =~ s/\.fastq\.gz/_trimmo\.fastq\.gz/;
+				}
+				elsif($fq =~ /\.fq\.gz/){
+					$fq =~ s/\.fq\.gz/_trimmo\.fq\.gz/;
+				}
+				elsif($fq =~ /\.fastq/){
+					$fq =~ s/\.fastq/_trimmo\.fastq\.gz/;
+				}
+				elsif($fq =~ /\.fq/){
+					$fq =~ s/\.fq/_trimmo\.fq\.gz/;
+				}
+				$fq = $dir_qc."/".$fq;
+				push(@R2_rev, $fq);
+			}
+			my $R2str_rev = join(",", @R2_rev);
+			
+			$cmd .=<<"EOS";
+if [ ! -e $bam ] && [ ! -e $sam ]; then
+	$hbinpath->{hisat2} --maxins 1000 --min-intronlen 20 --max-intronlen 20000 -k 1 --dta-cufflinks $ht2option_str --rfg 1,1 -p $cpu -x $refprefix -1 $R1str_rev -2 $R2str_rev -S $sam >> $log_file 2>&1
+	if grep -q 'core dump' $log_file; then
+		echo '! alignment failed, please check log.' >> $log_file
+		perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+		perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+		exit
+	else
+		if ! grep -q '\% overall alignment rate' $log_file; then
+			echo '! alignment might fail (misssing end mark), please check log.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+			perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+			exit
+		else
+			echo '! alignment finished.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam pass
+		fi
+	fi
+fi
+EOS
+		}
+		elsif($hfq->{status} eq 'SE'){
+			$cmd .=<<"EOS";
+if [ ! -e $bam ] && [ ! -e $sam ]; then
+	$hbinpath->{hisat2} --maxins 1000 --min-intronlen 20 --max-intronlen 20000 -k 1 --dta-cufflinks $ht2option_str -p $cpu -x $refprefix -U $R1str_rev -S $sam >> $log_file 2>&1
+	if grep -q 'core dump' $log_file; then
+		echo '! alignment failed, please check log.' >> $log_file
+		perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+		perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+		exit
+	else
+		if ! grep -q '\% overall alignment rate' $log_file; then
+			echo '! alignment might fail (misssing end mark), please check log.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+			perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+			exit
+		else
+			echo '! alignment finished.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam pass
+		fi
+	fi
+fi
+EOS
+		}
+	}
+}
+else{
+	if($hfq->{status} eq 'PE'){
+		$cmd .=<<"EOS";
+if [ ! -e $bam ] && [ ! -e $sam ]; then
+	$hbinpath->{hisat2} --maxins 1000 --min-intronlen 20 --max-intronlen 20000 -k 1 --dta-cufflinks $ht2option_str -p $cpu -x $refprefix -1 $hfq->{R1} -2 $hfq->{R2} -S $sam >> $log_file 2>&1
+	if grep -q 'core dump' $log_file; then
+		echo '! alignment failed, please check log.' >> $log_file
+		perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+		perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+		exit
+	else
+		if ! grep -q '\% overall alignment rate' $log_file; then
+			echo '! alignment might fail (misssing end mark), please check log.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+			perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+			exit
+		else
+			echo '! alignment finished.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam pass
+		fi
+	fi
+fi
+EOS
+	}
+	elsif($hfq->{status} eq 'SE'){
+		$cmd .=<<"EOS";
+if [ ! -e $bam ] && [ ! -e $sam ]; then
+	$hbinpath->{hisat2} --maxins 1000 --min-intronlen 20 --max-intronlen 20000 -k 1 --dta-cufflinks $ht2option_str -p $cpu -x $refprefix -U $hfq->{R1} -S $sam >> $log_file 2>&1
+	if grep -q 'core dump' $log_file; then
+		echo '! alignment failed, please check log.' >> $log_file
+		perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+		perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+		exit
+	else
+		if ! grep -q '\% overall alignment rate' $log_file; then
+			echo '! alignment might fail (misssing end mark), please check log.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam fail
+			perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+			exit
+		else
+			echo '! alignment finished.' >> $log_file
+			perl $hbinpath->{LogStamp} log_status.$host.txt ht2_aln $sam pass
+		fi
+	fi
+fi
+EOS
+	}
+}
+
+if($mode ne 'qconly'){
+	$cmd .=<<"EOS";
+perl $hbinpath->{Bt2sub_classifySAM} $wpath $sample 0 2 y 1000 4 samplename.csv op_algn n log_alignment_stats.csv $mode >> $log_file 2>&1
+if grep -q 'data structure collapsed' $log_file; then
+	echo '! sam file collapsed (possibly due to bitflip)' >> $log_file
+	exit
+fi
+if [ ! -e $bam ]; then
+	perl $hbinpath->{SAM2BAM_custom} $hbinpath->{samtools} $hbinpath->{picard} $hbinpath->{BuildBamIndex} $sam y 4 $cpu_tmp1 $hfq->{data_type} >> $log_file 2>&1
+fi
+if [ -e $native_bam ]; then
+	rm $native_bam
+fi
+EOS
+	
+	if($mode eq 'runall'){
+		my $subdir = "stringtie_".$sample;
+		my $out_gtf = "./$subdir/annotation_refGFF_".$sample.".gtf";
+		my $out_fpkm = "./$subdir/FPKM_refGFF_".$sample.".tsv";			#include both FPKM and TPM
+		my $subdir_ballgown = "./$subdir/ballgown";
+		my $out_isoform = "$subdir_ballgown/t_data.ctab";
+		my $cmd_stringtie =<<"EOS";
+	$hbinpath->{stringtie} $bam -p $cpu -G $gff -o $out_gtf -A $out_fpkm -b $subdir_ballgown -e
+EOS
+		
+		if($gff eq 'null' || ! -e $gff){
+			$out_gtf = "./$subdir/annotation_nullGFF_".$sample.".gtf";
+			$out_fpkm = "./$subdir/FPKM_nullGFF_".$sample.".tsv";			#include both FPKM and TPM
+			$cmd_stringtie =<<"EOS";
+	$hbinpath->{stringtie} $bam -o $out_gtf -p $cpu -A $out_fpkm
+EOS
+		}
+		
+		$cmd .=<<"EOS";
+if [ ! -d $subdir ]; then
+	mkdir $subdir
+fi
+if [ ! -e $out_fpkm ] && [ -e $bam ]; then
+$cmd_stringtie
+fi
+perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+EOS
+	}
+	else{
+		$cmd .=<<"EOS";
+perl $hbinpath->{Bt2sub_mvlog} $sample $wpath $HOME $cmd_str log
+EOS
+	}
+}
+
+$cmd .=<<"EOS";
+if [ -e $sh ]; then
+	cp $sh log
+	rm $sh
+fi
+if [ -e $sam ]; then
+	rm $sam
+fi
+echo '------END------'  >> $log_file
+date >> $log_file
+EOS
+
+if($cmd){
+	if($join_job){
+		open(my $rfh, ">>", $sh);
+		print $rfh $cmd;
+		close $rfh;
+		
+		if($outdir && -e $outdir){
+			print "! add script to [$outdir/$sh]\n";
+		}
+		else{
+			print "! add script to [$sh]\n";
+		}
+	}
+	else{
+		open(my $rfh, ">", $sh);
+		print $rfh $cmd;
+		close $rfh;
+		
+		if($outdir && -e $outdir){
+			print "! output [$outdir/$sh]\n";
+		}
+		else{
+			print "! output [$sh]\n";
+		}
+	}
+}
+
+}
+
+
+#---------------------------------------------------------------------
+sub Fpath{
+my ($wpath, $file) = @_;
+
+my $fpath = $file;
+my @Char = split(//, $file);
+if($Char[0] ne '/'){
+	my @D = split(/\//, $file);
+	my $nD = @D;
+	if($D[0] eq '.'){
+		my @RD;
+		for(my $i = 1; $i < $nD; $i++){
+			push(@RD, $D[$i]);
+		}
+		$fpath = $wpath."/".join("\/", @RD);
+	}
+	else{
+		$fpath = $wpath."/".join("\/", @D);
+	}
+}
+
+if($file && $file ne 'null' && ! -e $fpath){
+	print "! error : missing full path for [$file]...\n";
+}
+
+#print " [$file] > [$fpath]\n";
+
+return $fpath;
+}
+
+
+#---------------------------------------------------------------------
+sub Set01{
+my $param = shift;
+
+if($param){
+	$param = 1;
+}
+else{
+	$param = 0;
+}
+
+return $param;
+}
+
+
+#---------------------------------------------------------------------
+sub Rm{
+my $file = shift;
+
+if($file && -e $file){
+	system("rm $file");
+}
+
+}
+
+
+#---------------------------------------------------------------------
+sub Check_fastq{
+my $file = shift;
+my $host = shift;
+my $xp_wrapper = shift;
+my $wpath_ori = shift;
+
+if($xp_wrapper == 0){
+	print "! checking sample fastq...\n";
+}
+
+my $hash = {};
+if($file && $file ne '-' && $file ne 'null' && -e $file){
+	open(my $fh, "<", $file);
+	my $nrID = {};
+	my $cnt = 1;
+	while(my $line = <$fh>){
+		$line =~ s/\n//;
+		$line =~ s/\r//;
+		
+		if(! $line){
+			next;
+		}
+		elsif($line =~ /ID/ && $line =~ /directory/){
+			next;
+		}
+		elsif($line =~ /R1\tR2/){
+			next;
+		}
+		
+		my @Char = split(//, $line);
+		if($Char[0] eq '#'){
+			next;
+		}
+		
+		my @A = split(/\t/, $line);
+		if(! $A[0]){
+			print "\n! error : missing sample ID at line [$cnt]\n";
+			$hash->{status} = "fail";
+			last;
+		}
+		else{
+			$A[0] =~ s/\s//g;
+			if($nrID->{$A[0]}){
+				print "\n! error : duplicated sample ID [$A[0]] at line [$nrID->{$A[0]}] [$cnt]\n";
+				print "! modify [$file] to avoid overlap sample ID\n";
+				$hash->{status} = "fail";
+				last;
+			}
+		}
+		if(! $A[1]){
+			print "\n! error : missing directory information for sample [$A[0]]\n";
+			$hash->{status} = "fail";
+			last;
+		}
+		else{
+			$A[1] =~ s/\s//g;
+		}
+		if(! $A[2] && ! $A[3]){
+			print "\n! error : missing fastq string for sample [$A[0]]\n";
+			$hash->{status} = "fail";
+			last;
+		}
+		else{
+			$A[2] =~ s/\s//g;
+			$A[3] =~ s/\s//g;
+		}
+		
+		my @Char1 = split(//, $A[1]);
+		if(! -e $A[1]){
+			if(-e "$wpath_ori/$A[1]"){
+				$A[1] = "$wpath_ori/$A[1]";
+			}
+			else{
+				print "\n! error : missing directory [$A[1]] for sample [$A[0]]\n";
+				$hash->{status} = "fail";
+				last;
+			}
+		}
+		elsif($Char1[0] ne '/'){
+			if(-e "$wpath_ori/$A[1]"){
+				$A[1] = "$wpath_ori/$A[1]";
+			}
+			else{
+				print "\n! error : fastq directory must be FULL path : [$A[1]] for sample [$A[0]]\n";
+				$hash->{status} = "fail";
+				last;
+			}
+		}
+		
+		$nrID->{$A[0]} = $cnt;
+		
+	#	if($host eq 'shiho_gsc' && $A[1] =~ /\/lustre\/home/){
+	#		$A[1] =~ s/\/lustre\/home/\/prm\/scratch\/home/;
+	#	}
+		
+		my $data_type = "NA";
+		if($A[4]){
+			$data_type = $A[4];
+		}
+		
+		if($A[2] && $A[3] && $A[3] ne '-'){
+			my $nr = {};
+			my @R1;
+			my @R2;
+			
+			if($A[2]){
+				my @LFq = split(/,/, $A[2]);
+				foreach my $cand (@LFq){
+					my $path = $A[1]."/".$cand;
+					if(! $nr->{$path} && -e $path){
+						push(@R1, $path);
+						$nr->{$path} = 1;
+					}
+				}
+			}
+			if($A[3]){
+				my @LFq = split(/,/, $A[3]);
+				foreach my $cand (@LFq){
+					my $path = $A[1]."/".$cand;
+					if(! $nr->{$path} && -e $path){
+						push(@R2, $path);
+						$nr->{$path} = 1;
+					}
+				}
+			}
+			
+			@R1 = sort {$a cmp $b} @R1;
+			@R2 = sort {$a cmp $b} @R2;
+			my $numR1 = @R1;
+			my $numR2 = @R2;
+			my $str_R1 = join(",", @R1);
+			my $str_R2 = join(",", @R2);
+			
+			$hash->{data}{$cnt}{ID} = $A[0];
+			if($A[3] && $A[3] ne '-'){
+				if($numR1 == 0 || $numR2 == 0){
+					print " [$A[0]] = R1/2 files not present (!!!!!!!! error !!!!!!!!)\n";
+					print " [$A[1]] = target directory\n";
+					$hash->{data}{$cnt}{status} = "fail";
+					$hash->{status} = "fail";
+				}
+				elsif($numR1 != $numR2){
+					print " [$A[0]] = R1/2 files not paired (!!!!!!!! error !!!!!!!!)\n";
+					$hash->{data}{$cnt}{status} = "fail";
+					$hash->{status} = "fail";
+				}
+				elsif($numR1 == $numR2){
+					if($xp_wrapper == 0){
+						print " [$A[0]] = paired-end, $data_type\n";
+					}
+					$hash->{data}{$cnt}{status} = "PE";
+					$hash->{data}{$cnt}{R1} = $str_R1;
+					$hash->{data}{$cnt}{R2} = $str_R2;
+					$hash->{data}{$cnt}{data_type} = $data_type;
+				}
+			}
+			
+			my $i = 0;
+			foreach my $fq1 (@R1){
+				$i++;
+				if($xp_wrapper == 0){
+					print "  R1 [$i/$numR1] : [$fq1]\n";
+				}
+			}
+			$i = 0;
+			foreach my $fq2 (@R2){
+				$i++;
+				if($xp_wrapper == 0){
+					print "  R2 [$i/$numR2] : [$fq2]\n";
+				}
+			}
+			
+			if($hash->{status} && $hash->{status} eq 'fail'){
+				last;
+			}
+		}
+		elsif($A[2]){
+			my $nr = {};
+			my @R1;
+			if($A[2]){
+				my @LFq = split(/,/, $A[2]);
+				foreach my $cand (@LFq){
+					my $path = $A[1]."/".$cand;
+					if(! $nr->{$path} && -e $path){
+						push(@R1, $path);
+						$nr->{$path} = 1;
+					}
+					elsif(! -e $path){
+						$hash->{status} = "fail";
+					}
+				}
+			}
+			
+			@R1 = sort {$a cmp $b} @R1;
+			my $numR1 = @R1;
+			my $str_R1 = join(",", @R1);
+			
+			$hash->{data}{$cnt}{ID} = $A[0];
+			if($numR1){
+				if($xp_wrapper == 0){
+					print " [$A[0]] = single-end, $data_type\n";
+				}
+				$hash->{data}{$cnt}{status} = "SE";
+				$hash->{data}{$cnt}{R1} = $str_R1;
+				$hash->{data}{$cnt}{data_type} = $data_type;
+			}
+			
+			my $i = 0;
+			foreach my $fq1 (@R1){
+				$i++;
+				if($xp_wrapper == 0){
+					print "  R1 [$i/$numR1] : [$fq1]\n";
+				}
+			}
+			
+			if($hash->{status} && $hash->{status} eq 'fail'){
+				last;
+			}
+		}
+		$cnt++;
+	}
+	close $fh;
+}
+
+return $hash;
+}
+
+
+#----------------------------------------------------------
+sub SAVE{
+my $file = shift;
+my $str = shift;
+my $option = shift;
+
+if($str){
+	open(my $fh, ">", $file) or die;
+	print $fh $str;
+	close $fh;
+	
+	if(! $option){
+		print "! output [$file]\n";
+	}
+}
+
+}
+
+
+#---------------------------------------------------------------------
+sub Check_ht2index{
+my $refseq = shift;
+my $gff = shift;
+my $xp_wrapper = shift;
+
+if($xp_wrapper == 0){
+	print "\n! checking index files...\n";
+}
+
+my @F = split(/\//, $refseq);
+my $numF = @F;
+$refseq = pop(@F);
+my $dir = ".";
+if($numF > 1){
+	$dir = join("/", @F);
+}
+
+my $hash = {};
+$hash->{prefix} = $refseq;
+$hash->{status} = "false";
+
+if($refseq =~ /\.fasta\.gz/ || $refseq =~ /\.fa\.gz/){
+	print "! cannot use gzip fasta..., gunzip it before running pipeline\n";
+	$hash->{status} = "false";
+	return $hash;
+}
+elsif($refseq =~ /\.fasta/){
+	$hash->{prefix} =~ s/\.fasta//;
+}
+elsif($refseq =~ /\.fa/){
+	$hash->{prefix} =~ s/\.fa//;
+}
+
+$hash->{prefix0} = $hash->{prefix};
+my $idx1 = $dir."/".$hash->{prefix}.".1.ht2";
+my $idx2 = $dir."/".$hash->{prefix}.".2.ht2";
+my $idx3 = $dir."/".$hash->{prefix}.".3.ht2";
+my $idx4 = $dir."/".$hash->{prefix}.".4.ht2";
+my $idx5 = $dir."/".$hash->{prefix}.".5.ht2";
+my $idx6 = $dir."/".$hash->{prefix}.".6.ht2";
+my $idx7 = $dir."/".$hash->{prefix}.".7.ht2";
+my $idx8 = $dir."/".$hash->{prefix}.".8.ht2";
+my $fai = $dir."/".$refseq.".fai";
+$hash->{prefix} = $dir."/".$hash->{prefix};
+
+if(-e $idx1 && -e $idx2 && -e $idx3 && -e $idx4 && -e $idx5 && -e $idx6 && -e $idx7 && -e $idx8){
+	if($xp_wrapper == 0){
+		print " [$idx1] <OK>\n";
+		print " [$idx2] <OK>\n";
+		print " [$idx3] <OK>\n";
+		print " [$idx4] <OK>\n";
+		print " [$idx5] <OK>\n";
+		print " [$idx6] <OK>\n";
+		print " [$idx7] <OK>\n";
+		print " [$idx8] <OK>\n";
+	}
+	$hash->{status} = "true";
+}
+else{
+	$hash->{status} = "no_index";
+	if(! -e $idx1){
+		print " missing [$idx1] ...\n";
+	}
+	if(! -e $idx2){
+		print " missing [$idx2] ...\n";
+	}
+	if(! -e $idx3){
+		print " missing [$idx3] ...\n";
+	}
+	if(! -e $idx4){
+		print " missing [$idx4] ...\n";
+	}
+	if(! -e $idx5){
+		print " missing [$idx5] ...\n";
+	}
+	if(! -e $idx6){
+		print " missing [$idx6] ...\n";
+	}
+	if(! -e $idx7){
+		print " missing [$idx7] ...\n";
+	}
+	if(! -e $idx8){
+		print " missing [$idx8] ...\n";
+	}
+}
+if(-e $fai){
+	if($xp_wrapper == 0){
+		print " [$fai] <OK>\n";
+	}
+	$hash->{status} .= " true";
+}
+else{
+	print " missing [$fai] ...\n";
+	$hash->{status} .= " no_fai";
+}
+
+$hash->{splicesites} = "null";
+if($gff ne 'null' && -e $gff){
+	my @G = split(/\//, $gff);
+	my $numG = @G;
+	$gff = pop(@G);
+	my $gffdir = ".";
+	if($numG > 1){
+		$gffdir = join("/", @G);
+	}
+	$hash->{gff_prefix} = $gff;
+	
+	if($gff =~ /\.gz/){
+		print "! cannot use gzip Gff..., gunzip it before running pipeline\n";
+		$hash->{status} = "false";
+		return $hash;
+	}
+	elsif($gff =~ /\.gff3/){
+		$hash->{gff_prefix} =~ s/\.gff3//;
+	}
+	elsif($gff =~ /\.gff/){
+		$hash->{gff_prefix} =~ s/\.gff//;
+	}
+
+	$hash->{splicesites} = $gffdir."/".$hash->{gff_prefix}.".splicesites";
+	$hash->{gtf} = $gffdir."/".$hash->{gff_prefix}.".gtf";
+	
+	if(-e $hash->{splicesites}){
+		if($xp_wrapper == 0){
+			print " [$hash->{splicesites}] <OK>\n";
+		}
+		$hash->{status} .= " true";
+	}
+	else{
+		print " missing [$hash->{splicesites}] ...\n";
+		$hash->{status} .= " no_splicesites";
+	}
+}
+
+return $hash;
+}
+
+
+#---------------------------------------------------------------------
+sub Search_singularity_app{
+my ($hbinpath, $path_sif, $app, $wpath, $host, $HOME, $user) = @_;
+
+my $tmp = "_search_app_temp_".$user."_";
+if(-e $HOME){
+	$tmp = $HOME."/".$tmp;
+}
+
+my $cmd = "which singularity > $tmp 2>&1";
+system($cmd);
+
+open(my $fh, "<", $tmp);
+while(my $line = <$fh>){
+	$line =~ s/\n//;
+	$line =~ s/\r//;
+	
+	if($line){
+		my @A = split(/\//, $line);
+		my $numA = @A;
+		if($A[$numA - 1] eq 'singularity'){
+#			print " [singularity] = [$line] <OK>\n";
+			$hbinpath->{singularity} = $line;
+			last;
+		}
+	}
+}
+close $fh;
+system("rm $tmp");
+
+if(! $hbinpath->{singularity} || ! -e $hbinpath->{singularity}){
+	print " NOT found [singularity], please check PATH\n";
+	$hbinpath->{err} += 1;
+}
+else{
+	$cmd = "";
+	if($app eq 'vg'){
+		$cmd = "LC_ALL=C singularity exec $path_sif $app version > $tmp 2>&1";
+	}
+	elsif($app eq 'bowtie2' || $app eq 'gatk' || $app eq 'hisat2' || $app eq 'stringtie'){
+		$cmd = "LC_ALL=C singularity exec $path_sif $app --version > $tmp 2>&1";
+	}
+	elsif($app eq 'samtools' || $app eq 'bcftools' || $app eq 'bgzip' || $app eq 'tabix'){
+		$cmd = "LC_ALL=C singularity exec $path_sif $app --version | grep $app > $tmp 2>&1";
+	}
+	elsif($app eq 'gffread' || $app eq 'hisat2_extract_splice_sites.py'){
+		$cmd = "LC_ALL=C singularity exec $path_sif $app -h > $tmp 2>&1";
+	}
+	elsif($app =~ /\.jar/){
+		$cmd = "LC_ALL=C singularity exec $path_sif java -jar /usr/local/bin/$app > $tmp 2>&1";
+	}
+	
+	if($cmd){
+		system($cmd);
+		
+		my $app_judge = "false";
+		open(my $fh, "<", $tmp);
+		while(my $line = <$fh>){
+			$line =~ s/\n//;
+			$line =~ s/\r//;
+			if(! $line){
+				next;
+			}
+			
+			if($app eq 'vg' && $line =~ /vg version/){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK> ($line)\n";
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'java' && $line =~ /openjdk /){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK> ($line)\n";
+				
+				my @PD = split(/\s/, $hbinpath->{$app});
+				$hbinpath->{$app} = join(",", @PD);
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'gatk' && $line =~ /The Genome Analysis Toolkit /){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK> ($line)\n";
+				
+				my @PD = split(/\s/, $hbinpath->{$app});
+				$hbinpath->{$app} = join(",", @PD);
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'bowtie2' && $line =~ /bowtie2-align-s version/){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+						$hbinpath->{bt2build} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif bowtie2-build";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+						$hbinpath->{bt2build} = "LC_ALL=C singularity exec $path_sif bowtie2-build";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+						$hbinpath->{bt2build} = "LC_ALL=C singularity exec --bind /media $path_sif bowtie2-build";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+						$hbinpath->{bt2build} = "LC_ALL=C singularity exec $path_sif bowtie2-build";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK> ($line)\n";
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'hisat2' && $app ne 'hisat2_extract_splice_sites.py' && $line =~ /hisat2-align-s version/){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+						$hbinpath->{ht2build} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif hisat2-build";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+						$hbinpath->{ht2build} = "LC_ALL=C singularity exec $path_sif hisat2-build";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+						$hbinpath->{ht2build} = "LC_ALL=C singularity exec --bind /media $path_sif hisat2-build";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+						$hbinpath->{ht2build} = "LC_ALL=C singularity exec $path_sif hisat2-build";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK> ($line)\n";
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'stringtie' && $line =~ /2.2.2/){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK> ($line)\n";
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'samtools' || $app eq 'bcftools' || $app eq 'bgzip' || $app eq 'tabix'){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK> ($line)\n";
+				
+				my @PD = split(/\s/, $hbinpath->{$app});
+				$hbinpath->{$app} = join(",", @PD);
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'hisat2_extract_splice_sites.py' && $line =~ /USAGE/i){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK>\n";
+				
+				my @PD = split(/\s/, $hbinpath->{$app});
+				$hbinpath->{$app} = join(" ", @PD);
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app eq 'gffread' && $line =~ /USAGE/i){
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app} = "LC_ALL=C singularity exec --bind /media $path_sif $app";
+					}
+					else{
+						$hbinpath->{$app} = "LC_ALL=C singularity exec $path_sif $app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app}] <OK>\n";
+				
+				my @PD = split(/\s/, $hbinpath->{$app});
+				$hbinpath->{$app} = join(" ", @PD);
+				
+				$app_judge = "true";
+				last;
+			}
+			elsif($app =~ /\.jar/ && $line =~ /USAGE/i){
+				my $app_prefix = $app;
+				$app_prefix =~ s/-0\.38\.jar//;
+				$app_prefix =~ s/\.jar//;
+				
+				if($host eq 'shiho_gsc'){
+					if($wpath =~ /\/data2\//){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app_prefix} = "LC_ALL=C singularity exec --bind /$WD[1]/$WD[2] $path_sif java -jar /usr/local/bin/$app";
+					}
+					else{
+						$hbinpath->{$app_prefix} = "LC_ALL=C singularity exec $path_sif java -jar /usr/local/bin/$app";
+					}
+				}
+				else{
+					if($wpath =~ /\/media/){
+						my @WD = split(/\//, $wpath);
+						$hbinpath->{$app_prefix} = "LC_ALL=C singularity exec --bind /media $path_sif java -jar /usr/local/bin/$app";
+					}
+					else{
+						$hbinpath->{$app_prefix} = "LC_ALL=C singularity exec $path_sif java -jar /usr/local/bin/$app";
+					}
+				}
+				print " [$app] = [$hbinpath->{$app_prefix}] <OK>\n";
+				
+				my @PD = split(/\s/, $hbinpath->{$app_prefix});
+				$hbinpath->{$app_prefix} = join(",", @PD);
+				
+				$app_judge = "true";
+				last;
+			}
+		}
+		close $fh;
+		system("rm $tmp");
+		
+		if($app_judge eq 'false'){
+			print " NOT found [$app], please check PATH\n";
+			$hbinpath->{err} += 1;
+		}
+	}
+	else{
+		print " NOT found [$app], please check PATH\n";
+		$hbinpath->{err} += 1;
+	}
+}
+
+return $hbinpath;
+}
+
+
+#---------------------------------------------------------------------
+sub Search_app2{
+my ($hbin, $script_path, $HOME, $xp_wrapper, $user) = @_;
+
+my @APP = keys(%{$hbin});
+@APP = sort {$a cmp $b} @APP;
+my $tmp = "_search_app_temp_".$user."_";
+if(-e $HOME){
+	$tmp = $HOME."/".$tmp;
+}
+
+if($xp_wrapper == 0){
+	print "! checking PATH of required programs...\n";
+}
+
+my $hash = {};
+my $happ = {};
+foreach my $app (@APP){
+	my $Bin = $hbin->{$app};
+	foreach my $bin (@{$Bin}){
+		system("find $script_path | grep $bin | grep -v '4.1.8' > $tmp");
+#		if(-e "$HOME/miniconda3/bin"){
+#			system("find $HOME/miniconda3/bin | grep $bin >> $tmp");
+#		}
+		if($app =~ /container_/){
+			if(-e "/data2/Soybean_genome/container_sif"){
+				system("find /data2/Soybean_genome/container_sif/ | grep $bin >> $tmp");
+			}
+			elsif(-e "/media/hdd0/container_sif"){
+				system("find /media/hdd0/container_sif/ | grep $bin >> $tmp");
+			}
+		}
+		open(my $fh, "<", $tmp);
+		while(my $line = <$fh>){
+			$line =~ s/\n//;
+			$line =~ s/\r//;
+			
+			if($line){
+				my @A = split(/\//, $line);
+				my $numA = @A;
+				if($A[$numA - 1] eq $bin){
+					$hash->{$bin} = $line;
+					last;
+				}
+			}
+		}
+		close $fh;
+		system("rm $tmp");
+		
+		if(! $hash->{$bin} || ! -e $hash->{$bin}){
+			system("which $bin > $tmp");
+			open(my $fh, "<", $tmp);
+			while(my $line = <$fh>){
+				$line =~ s/\n//;
+				$line =~ s/\r//;
+				
+				if($line && $line =~ /$bin/i){
+					$hash->{$bin} = $line;
+					last;
+				}
+			}
+			close $fh;
+			system("rm $tmp");
+		}
+	}
+	
+	foreach my $bin (@{$Bin}){
+		if($hash->{$bin} && -e $hash->{$bin}){
+			if($bin !~ /bowtie2/ && $bin !~ /samtools/ && $bin !~ /gatk/){
+				if($xp_wrapper == 0){
+					print " [$bin] = [$hash->{$bin}] <OK>\n";
+				}
+				$happ->{$app} = $hash->{$bin};
+			}
+			elsif($bin =~ /custom/){
+				if($xp_wrapper == 0){
+					print " [$bin] = [$hash->{$bin}] <OK>\n";
+				}
+				$happ->{$app} = $hash->{$bin};
+			}
+			elsif($bin =~ /bowtie2/){
+				my $testcmd = "$hash->{$bin} --version > $tmp";
+				system($testcmd);
+				
+				my $appver;
+				open(my $fh, "<", $tmp);
+				while(my $line = <$fh>){
+					$line =~ s/\n//;
+					$line =~ s/\r//;
+					
+					if($line && $line =~ /bowtie2-align-s version /i){
+						my @tmp2 = split(/bowtie2-align-s version /, $line);
+						my @tmp3 = split(/\./, $tmp2[1]);
+						$appver = shift(@tmp3);
+						$appver .= ".".join("", @tmp3);
+						last;
+					}
+				}
+				close $fh;
+				system("rm $tmp");
+				
+				my @F = split(/\//, $hash->{$bin});
+				my $numF = @F;
+				$F[$numF - 1] = "bowtie2-build";
+				$happ->{bt2build} = join("/", @F);
+				unless(-e $happ->{bt2build}){
+					$happ->{bt2build} = "bowtie2-build";
+				}
+				
+				if($appver < 2.34){
+					if($xp_wrapper == 0){
+						print " [$bin] = [$hash->{$bin}] (version $appver) -> please use ver2.34 or later\n";
+					}
+					$hash->{err} += 1;
+				}
+				else{
+					if($xp_wrapper == 0){
+						print " [$bin] = [$hash->{$bin}] <OK> (version $appver)\n";
+					}
+					$happ->{$app} = $hash->{$bin};
+				}
+			}
+			elsif($bin =~ /samtools/){
+				my $testcmd = "$hash->{$bin} --version > $tmp 2>&1";
+				system($testcmd);
+				
+				my $appver;
+				open(my $fh, "<", $tmp);
+				while(my $line = <$fh>){
+					$line =~ s/\n//;
+					$line =~ s/\r//;
+					
+					if($line && $line =~ /samtools /i){
+						my @tmp2 = split(/samtools /, $line);
+						$appver = $tmp2[1];
+						last;
+					}
+				}
+				close $fh;
+				system("rm $tmp");
+				
+				my @tmp = split(/\./, $appver);
+				my $ntmp = @tmp;
+				my @tmp2;
+				for(my $i = 0; $i <= 1; $i++){
+					push(@tmp2, $tmp[$i]);
+				}
+				$appver = join(".", @tmp2);
+				
+				if($appver < 1.10){
+					if($xp_wrapper == 0){
+						print " [$bin] = [$hash->{$bin}] (version $appver) -> please use ver1.10 or later\n";
+					}
+					$hash->{err} += 1;
+				}
+				else{
+					if($xp_wrapper == 0){
+						print " [$bin] = [$hash->{$bin}] <OK> (version $appver)\n";
+					}
+					$happ->{$app} = $hash->{$bin};
+				}
+			}
+			elsif($bin =~ /gatk/){
+				my $testcmd1 = "$hash->{$bin} --version > $tmp 2>&1";
+				my $tmp_bin = $hash->{$bin};
+				$tmp_bin =~ s/gatk-4.6.1.0\/gatk/gatk-4.6.1.0\/gatk-package-4.6.1.0-local.jar/;
+				my $testcmd2 = "$HOME/miniconda3/bin/java -jar $tmp_bin --version >> $tmp 2>&1";
+				system($testcmd1);
+				system($testcmd2);
+				
+				my $appver;
+				open(my $fh, "<", $tmp);
+				while(my $line = <$fh>){
+					$line =~ s/\n//;
+					$line =~ s/\r//;
+					
+					if($line && $line =~ /The Genome Analysis Toolkit/i){
+						my @tmp2 = split(/v/, $line);
+						my @tmp3 = split(/\./, $tmp2[1]);
+						$appver = shift(@tmp3);
+						$appver .= ".".join("", @tmp3);
+					}
+				}
+				close $fh;
+				system("rm $tmp");
+				
+				if($appver < 4.1){
+					if($xp_wrapper == 0){
+						print " [$bin] = [$hash->{$bin}] (version $appver) -> please use ver4.1 or later\n";
+					}
+					$hash->{err} += 1;
+				}
+				else{
+					if($xp_wrapper == 0){
+						print " [$bin] = [$hash->{$bin}] <OK> (version $appver)\n";
+					}
+					$happ->{$app} = $hash->{$bin};
+				}
+			}
+		}
+		else{
+			print " NOT found [$bin], please check PATH\n";
+			$happ->{err} += 1;
+		}
+	}
+}
+
+return $happ;
+}
+
+
+#---------------------------------------------------------------------
+sub RmChars{
+my $outdir = shift;
+
+if($outdir){
+	$outdir =~ s/\`//g;
+	$outdir =~ s/\+//g;
+	$outdir =~ s/\///g;
+	$outdir =~ s/\;//g;
+	$outdir =~ s/\://g;
+	$outdir =~ s/\^//g;
+	$outdir =~ s/\\//g;
+	$outdir =~ s/\#//g;
+	$outdir =~ s/\&//g;
+	$outdir =~ s/\%//g;
+	$outdir =~ s/\$//g;
+	$outdir =~ s/\=//g;
+	$outdir =~ s/\!//g;
+	$outdir =~ s/\~//g;
+	$outdir =~ s/\@//g;
+	$outdir =~ s/\[//g;
+	$outdir =~ s/\]//g;
+	$outdir =~ s/\(//g;
+	$outdir =~ s/\)//g;
+	$outdir =~ s/\'//g;
+	$outdir =~ s/\"//g;
+	$outdir =~ s/\*//g;
+	$outdir =~ s/\|//g;
+}
+
+if($outdir){
+	return $outdir;
+}
+else{
+	return "";
+}
+
+}
+
+
+#---------------------------------------------------------------------
+sub Check_script_permission{
+my $path = shift;
+my $HOME = shift;
+my $user = shift;
+
+my $judge = 0;
+my $tmp = "__tmp_cnDB_".$user."__";
+#my $tmp = "$HOME/__tmp_cnDB";
+system("ls -all $path > $tmp 2> /dev/null");
+system("ls -all $path/scripts >> $tmp 2> /dev/null");
+system("ls -all $path/bin >> $tmp 2> /dev/null");
+
+unless(-e $tmp){
+	print "! error : you don't have write permission in the current directory ...\n";
+	$judge++;
+}
+else{
+	open(my $fh, "<", $tmp);
+	while(my $line = <$fh>){
+		$line =~ s/\n//;
+		$line =~ s/\r//;
+		
+		my @A = split(/\s/, $line);
+		my $n = @A;
+		my $permission = $A[0];
+		my $file = $A[$n - 1];
+		
+		if($permission =~ /d/){
+			next;
+		}
+		elsif($file =~ /\.pl/ || $file =~ /\.pm/ || $file =~ /bt2_batch/){
+			if(-e "$path/$file"){
+				$file = "$path/$file";
+			}
+			elsif(-e "$path/scripts/$file"){
+				$file = "$path/scripts/$file";
+			}
+			
+			if($permission !~ /-..x..x..x/ && $permission !~ /-..x....../){
+				print "! error : change file permissions to executable : [$file ($permission)] ...\n";
+				$judge++;
+			}
+		}
+	}
+	close $fh;
+}
+
+if(-e $tmp){
+	system("rm $tmp");
+}
+
+return $judge;
+}
+
+
