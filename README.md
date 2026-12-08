@@ -47,7 +47,7 @@ Singularity container and tutorial dataset are provided via:
 [Link](https://cgdb.dna.naro.go.jp/data/github/CropGenWeaver/dnl)
 <br>(~20 Gbytes)
 
-The following programs are pre-installed in the container:
+The following programs are pre-installed in the container `container_ryv2d.sif`:
 ```
  [hisat2] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif hisat2] (version 2.2.1)
  [minimap2] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif minimap2] (2.28-r1209)
@@ -80,7 +80,7 @@ Note: Users of this pipeline are requested to cite the original publications des
 ## Additional Setup
 Tutorial data directory contains the following files:
 ```
-ls -all tutrial_CGWpipeline/
+$ ls -all tutrial_CGWpipeline/
 ```
 ```
 -rw-rw-r-- 1 user group   273 Date 21:34 cmd_example.sh
@@ -91,6 +91,42 @@ drwxr-xr-x 2 user group 65536 Date 22:10 embryophyta_odb9
 drwxrwxr-x 2 user group  4096 Date 22:10 RfamDB
 drwxrwxr-x 2 user group  4096 Date 21:28 sif
 ```
+The BUSCO datasets `embryophyta_odb12` and `embryophyta_odb9` are not distributed with this pipeline. Users must download them separately from the BUSCO website and place them in the designated directories before running the workflow.
+The `data` directory contains a small-scale dataset for tutorial purposes.
+<br>
+
+`config_ex.tsv` is an example of configuration file containing the PATH of fastq lists:
+
+
+## Command Line
+Example command for running the pipeline with the tutorial dataset:
+```
+$ cd tutrial_CGWpipeline/
+$ /path/to/CGWannot-pipe run /path/to/singularity/container_ryv2d.sif 
+```
+```
+! usage : CGWannot-pipe run -g [fasta] -c [config (.tsv)] -e [expected num_gene] -t [cpu] -o [output directory] -p [geneID prefix] -r [final GFF name] -i [STR for col.2 of GFF] -x [embryophyta_odb12] -y [embryophyta_odb9] -z [RfamDB]
+
+  --genome or -g             : assembly fasta (required)
+  --config or -c             : config TSV file containing informatino of RNAseq and hint sequence datasets
+  --output_dir or -d         : output directory
+  --result_gff or -r         : result GFF file name
+  --prefix_geneID or -p      : Gene ID prefix
+  --digit_geneID or -d       : Gene ID numbering digit
+  --annotation_version or -a : version prefix attached to Gene ID string
+  --institute or -i          : Description in column.2 of GFF
+  --x or -x                  : path of busco lineage embryophyta12 (required)
+  --y or -y                  : path of busco lineage embryophyta9 (required)
+  --z or -z                  : path of RfamDB (required)
+  --wo_braker or -w          : not use braker but use augustus + RNAseq hints
+```
+
+To run the pipeline with the tutorial datasets, use a command similar to the following:
+```
+$ /path/to/CGWannot-pipe run /path/to/singularity/container_ryv2d.sif -g ./data/assembly.fasta -c config_ex.tsv -e 100 -t 32 -o test01 -p GeneID -i CGWpipeline -x ./embryophyta_odb12 -y ./embryophyta_odb9 -z ./RfamDB -r final_result.gff
+```
+
+
 
 
 
