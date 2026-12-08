@@ -150,7 +150,6 @@ $ ls -all test01/
 -rw-rw-r--  1 user group 242668 Date 13:33 final_result.gff.native
 -rw-rw-r--  1 user group  75693 Date 13:33 final_result_protein.fasta
 ```
-<br>
 
 ## Citations
 To be announced. A manuscript describing this pipeline is currently under review.
