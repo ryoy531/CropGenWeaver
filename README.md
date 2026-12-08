@@ -137,6 +137,11 @@ To run the pipeline with the tutorial datasets, use a command similar to the fol
 ```
 $ /path/to/CGWannot-pipe run /path/to/singularity/container_ryv2d.sif -g ./data/assembly.fasta -c config_ex.tsv -e 100 -t 32 -o test01 -p GeneID -i CGWpipeline -x ./embryophyta_odb12 -y ./embryophyta_odb9 -z ./RfamDB -r final_result.gff
 ```
+<br>
+If pipeline finishes successfully, the following files are generated:
+```
+$ ls -all test01/
+```
 
 
 
