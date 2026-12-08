@@ -1,1 +1,0 @@
-~/pipeline/pub-CropGenWeaver-pipeline/CGWannot-pipe run /media/localcache/singularity/container_ryv2d.sif -g ./data/assembly.fasta -c config_ex.tsv -e 100 -t 32 -o test01 -p GeneID -i CGWpipeline -x ./embryophyta_odb12 -y ./embryophyta_odb9 -z ./RfamDB -r final_result.gff

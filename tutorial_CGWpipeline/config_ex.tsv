@@ -1,7 +1,0 @@
-data_type	list_path	CPU_thread	nprocess
-RNAseq_fastq_list	data/shortread_RNAseq/template_fastq_path_table.tsv	4	22
-ONT_direct_RNAseq	-	-	-
-ONT_cDNAseq	data/longread_RNAseq/template_fastq_path_table.tsv	32	-
-hint_transcript	data/hint_transcript.fasta	-	-
-Augustus_species	data/augustus-3.5.0/config/species/Enrei341a	32	-
-protein_fasta_for_gth	data/other_species_protein.fasta	32	-
