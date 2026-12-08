@@ -4,7 +4,7 @@ CropGenWeaver is an automated genome annotation pipeline designed for plant geno
 
 **Key features include:**
 - Primary gene prediction based on ONT full-length cDNA sequencing data (Dataset 1).
-- Generation of complementary gene prediction evidence using Braker3 (RNA-seq), AUGUSTUS (ab initio prediction), and GenomeThreader (protein homology) (Dataset 2).
+- Generation of complementary gene prediction evidence using Braker3 (RNA-seq), AUGUSTUS (<i>ab initio</i> prediction), and GenomeThreader (protein homology) (Dataset 2).
 - Consensus gene model construction from Dataset 2 using EVidenceModeler.
 - Integration of the primary ONT-based gene models (Dataset 1) with the consensus models from Dataset 2, with support from RNA-seq alignments, InterPro domain annotations, and other evidence sources to improve annotation accuracy.
 - Automated annotation refinement workflow.
@@ -35,3 +35,14 @@ Required Perl modules:
 - CPU: AMD Ryzen 9 3950X or equivalent (or higher)
 - Memory: 128 GB RAM minimum
 - Recommended memory: 512 GB RAM or more
+
+## Singularity container and tutorial dataset
+Singularity container and tutorial dataset are provided via:
+[Link](https://cgdb.dna.naro.go.jp/data/github/CropGenWeaver/dnl)
+<br>(~20 Gbytes)
+
+
+
+
+
+
