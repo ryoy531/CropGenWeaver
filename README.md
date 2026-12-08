@@ -36,10 +36,67 @@ Required Perl modules:
 - Memory: 128 GB RAM minimum
 - Recommended memory: 512 GB RAM or more
 
-## Singularity container and tutorial dataset
+## Download Pipeline
+To download pipeline, type the following command:
+```
+$ git clone https://github.com/ryoy531/CropGenWeaver
+```
+
+## Singularity Container and Tutorial Dataset
 Singularity container and tutorial dataset are provided via:
 [Link](https://cgdb.dna.naro.go.jp/data/github/CropGenWeaver/dnl)
 <br>(~20 Gbytes)
+
+The following programs are pre-installed in the container:
+```
+ [hisat2] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif hisat2] (version 2.2.1)
+ [minimap2] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif minimap2] (2.28-r1209)
+ [samtools] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif samtools] (samtools 1.21)
+ [gffread] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif gffread]
+ [blastn] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif blastn] (2.10.1+)
+ [blastp] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif blastp] (2.10.1+)
+ [hmmsearch] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif hmmsearch] (HMMER 3.4)
+ [makeblastdb] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif makeblastdb] (2.10.1+)
+ [cluster_gff] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif cluster_gff]
+ [collapse_partials] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif collapse_partials]
+ [polish_clusters] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif polish_clusters]
+ [spliced_bam2gff] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif spliced_bam2gff]
+ [busco] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif busco] <5.8.3>
+ [stringtie] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif stringtie] (2.2.2)
+ [blat] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif blat] (35x1 fast sequence search command line tool)
+ [blat2hints] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif blat2hints.pl]
+ [augustus-3.5.0] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif augustus] (3.5.0)
+ [braker] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif braker.pl] (3.0.8)
+ [gth] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif gth] (1.7.0)
+ [evidence_modeler] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif evidence_modeler.pl]
+ [EVM_to_GFF3] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif EVM_to_GFF3.pl]
+ [interproscan] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif interproscan.sh] (5.65-97.0)
+ [cmscan] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif cmscan] (1.1.2)
+ [tRNAscan-SE] = [LC_ALL=C singularity exec /path/to/container_ryv2d.sif tRNAscan-SE] (2.0.6)
+ ```
+Note: Users of this pipeline are requested to cite the original publications describing the individual software tools incorporated into the workflow, in addition to citing CropGenWeaver.
+<br>
+
+## Additional Setup
+Tutorial data directory contains the following files:
+```
+ls -all tutrial_CGWpipeline/
+```
+```
+-rw-rw-r-- 1 user group   273 Date 21:34 cmd_example.sh
+-rwxr-x--- 1 user group   388 Date 21:31 config_ex.tsv
+drwxrwxr-x 5 user group  4096 Date 21:27 data
+drwxr-xr-x 5 user group  4096 Date 22:10 embryophyta_odb12
+drwxr-xr-x 2 user group 65536 Date 22:10 embryophyta_odb9
+drwxrwxr-x 2 user group  4096 Date 22:10 RfamDB
+drwxrwxr-x 2 user group  4096 Date 21:28 sif
+```
+
+
+
+
+
+
 
 
 
