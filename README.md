@@ -95,8 +95,19 @@ The BUSCO datasets `embryophyta_odb12` and `embryophyta_odb9` are not distribute
 The `data` directory contains a small-scale dataset for tutorial purposes.
 <br>
 
-`config_ex.tsv` is an example of configuration file containing the PATH of fastq lists:
+The `config_ex.tsv` file is an example configuration file containing the paths to the FASTQ file lists and other input resources required for the pipeline.
 
+| data_type | list_path | CPU_thread | nprocess |
+|-----------|-----------|------------|----------|
+| RNAseq_fastq_list | data/shortread_RNAseq/template_fastq_path_table.tsv | 4 | 22 |
+| ONT_direct_RNAseq | - | - | - |
+| ONT_cDNAseq | data/longread_RNAseq/template_fastq_path_table.tsv | 32 | - |
+| hint_transcript | data/hint_transcript.fasta | - | - |
+| Augustus_species | data/augustus-3.5.0/config/species/Enrei341a | 32 | - |
+| protein_fasta_for_gth | data/other_species_protein.fasta | 32 | - |
+
+*Users should modify the settings as needed when using their own datasets.
+<br><br>
 
 ## Command Line
 Example command for running the pipeline with the tutorial dataset:
@@ -120,6 +131,7 @@ $ /path/to/CGWannot-pipe run /path/to/singularity/container_ryv2d.sif
   --z or -z                  : path of RfamDB (required)
   --wo_braker or -w          : not use braker but use augustus + RNAseq hints
 ```
+<br>
 
 To run the pipeline with the tutorial datasets, use a command similar to the following:
 ```
